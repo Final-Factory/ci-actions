@@ -16,7 +16,7 @@ mkdir -p "$tmp/bin" "$tmp/binc"
 cat > "$tmp/bin/sccache" <<'FAKE'
 #!/usr/bin/env bash
 echo "$*" >> "$TMPD/scc.log"
-[ "$1" = --start-server ] && env | grep -E '^(SCCACHE_|RUSTC_WRAPPER)' | sort > "$TMPD/scc.env"
+[ "$1" = --start-server ] && env | grep -E '^(SCCACHE_|RUSTC_WRAPPER|CARGO_HOME=)' | sort > "$TMPD/scc.env"
 if [ "${SCC_HANG:-}" = "$1" ]; then
   # What MSYS keeps for a native process: its Windows pid, in /proc/PID/winpid (RUST_CACHE_PROC stands in for /proc).
   [ -n "${RUST_CACHE_PROC:-}" ] && { mkdir -p "$RUST_CACHE_PROC/$$"; echo 4242 > "$RUST_CACHE_PROC/$$/winpid"; }
@@ -135,7 +135,7 @@ run() {   # env assignments... ; prints the script's exit status
              PUT_RC PUT_SLOW SCC_START_FAIL SCC_STATS_FAIL SCC_DIES SCC_HANG SCC_WHO; do unset "$v"; done
     env PATH="$tmp/bin:/usr/bin:/bin" TMPD="$tmp" GITHUB_ENV="$tmp/genv" \
         GITHUB_REPOSITORY=Final-Factory/ffu GITHUB_WORKSPACE=/w/ffu RUNNER_TEMP="$tmp/rt" RUNNER_NAME=r1 \
-        RUNNER_OS=Linux GITHUB_EVENT_NAME=pull_request GITHUB_REF=refs/pull/7/merge RUST_CACHE_BREAKER_SECS=600 \
+        HOME=/home/t RUNNER_OS=Linux GITHUB_EVENT_NAME=pull_request GITHUB_REF=refs/pull/7/merge RUST_CACHE_BREAKER_SECS=600 \
         VERB=start "$@" "$here/rust-cache.sh" > "$tmp/log" 2>&1
   )
   echo $?
@@ -453,7 +453,17 @@ check "':' on Linux and macOS" "$(genv SCCACHE_BASEDIRS)" "/w/ffu:/h/.cargo:$tmp
 run FF_COMPILE_CACHE_DIR="$tmp/c" RUNNER_OS=Windows GITHUB_WORKSPACE='D:\a\ffu\ffu' CARGO_HOME='C:\Users\r\.cargo' RUNNER_TEMP='D:\a\_temp' BASEDIRS='E:\x' >/dev/null
 check "';' on Windows" "$(genv SCCACHE_BASEDIRS)" 'D:\a\ffu\ffu;C:\Users\r\.cargo;D:\a\_temp;E:\x'
 run FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null
-check "no CARGO_HOME: skipped" "$(genv SCCACHE_BASEDIRS)" "/w/ffu:$tmp/rt"
+check "no CARGO_HOME: its default, \$HOME/.cargo, is in" "$(genv SCCACHE_BASEDIRS)" "/w/ffu:/home/t/.cargo:$tmp/rt"
+
+echo "CARGO_HOME (sccache hashes CARGO_* into its keys: both sides of a shared cache need the same value)"
+run FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null
+check "unset: exported as \$HOME/.cargo to the later steps and the server" "$(genv CARGO_HOME) $(senv CARGO_HOME)" "/home/t/.cargo /home/t/.cargo"
+run FF_COMPILE_CACHE_DIR="$tmp/c" CARGO_HOME=/h/.cargo >/dev/null
+check "set: exported as it is" "$(genv CARGO_HOME) $(senv CARGO_HOME)" "/h/.cargo /h/.cargo"
+run PATH="$tmp/bin:$tmp/bincyg:/usr/bin:/bin" RUNNER_OS=Windows FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null
+check "Windows, unset: the native form, and in the base directories" "$(genv CARGO_HOME) $(genv SCCACHE_BASEDIRS)" "W:/home/t/.cargo /w/ffu;W:/home/t/.cargo;$tmp/rt"
+run VERB=start >/dev/null
+check "cache off: CARGO_HOME is not touched" "$(count '^CARGO_HOME=' "$tmp/genv")" 0
 
 echo "the sccache server's port"
 run FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null; p1=$(genv SCCACHE_SERVER_PORT)

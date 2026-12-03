@@ -594,7 +594,15 @@ fi
 sep=:; [ "${RUNNER_OS:-}" = Windows ] && sep=';'
 bd=
 addbd() { [ -n "$1" ] || return 0; bd=${bd:+$bd$sep}$1; }
-addbd "${GITHUB_WORKSPACE:-}"; addbd "${CARGO_HOME:-}"; addbd "${RUNNER_TEMP:-}"
+# sccache 0.20.1 hashes every CARGO_* variable into the key, so CARGO_HOME must be the same on both sides of a
+# shared cache whether or not the runner set it: export its effective value (a native form on Windows).
+cargohome=${CARGO_HOME:-}
+if [ -z "$cargohome" ] && [ -n "${HOME:-}" ]; then
+  cargohome=$HOME/.cargo
+  if [ "${RUNNER_OS:-}" = Windows ] && command -v cygpath >/dev/null 2>&1; then cargohome=$(cygpath -w "$cargohome"); fi
+fi
+if [ -n "$cargohome" ]; then setenv CARGO_HOME "$cargohome" || cargohome=; fi
+addbd "${GITHUB_WORKSPACE:-}"; addbd "$cargohome"; addbd "${RUNNER_TEMP:-}"
 while IFS= read -r p; do addbd "${p%$'\r'}"; done <<< "${BASEDIRS:-}"
 setenv SCCACHE_BASEDIRS "$bd"
 

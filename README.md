@@ -65,7 +65,11 @@ only ever reads. `stop` (at the end) prints the hits, misses and errors, stops s
 the entries the job added. It must run with `if: always()`, and on a writing job the workflow needs
 `permissions: id-token: write`, or nothing is uploaded. Neither verb ever fails a job for a cache; only an unknown `verb`
 does. Set `CARGO_INCREMENTAL=0` for the build: sccache does not cache incremental compiles, so without it the workspace's
-own crates are never cached.
+own crates are never cached. Keep the build's `CARGO_*` environment equal to the other side of the shared cache: sccache
+0.20.1 hashes every `CARGO_*` variable into its keys, so a job and a slot that differ in any of them never hit each other
+(one review measured 0 of 13 hits because `CARGO_HOME` was set on one side only). The slot set is `CARGO_HOME` and
+`CARGO_PROFILE_DEV_DEBUG=line-tables-only`; `start` exports `CARGO_HOME` itself (see below), and a caller sets the rest
+(`CARGO_PROFILE_DEV_DEBUG` and any other `CARGO_*`) the same as the slots do, or the slots will not hit.
 
 | Input | |
 |---|---|
@@ -161,7 +165,8 @@ paths (`cygpath`, `taskkill`) are written from the documentation and are not ver
 `start` sets, for the later steps and for the sccache server it starts: `RUSTC_WRAPPER`, `SCCACHE_DIR`,
 `SCCACHE_CACHE_SIZE` (`local-gb`, but `1000000G` for a job that only reads the machine folder), `SCCACHE_LOCAL_RW_MODE` (`READ_WRITE` on the writing job's own folder, else `READ_ONLY`), `SCCACHE_WEBDAV_ENDPOINT` (`$server/cache`, no trailing slash), `SCCACHE_WEBDAV_KEY_PREFIX`, `SCCACHE_WEBDAV_RW_MODE` (always `READ_ONLY`),
 `SCCACHE_WEBDAV_DISABLE_CREATE_DIR`, `SCCACHE_SKIP_CACHE_CHECK`, `SCCACHE_CACHE_READ_TIMEOUT_SECS=3` (a stalled cache read stops holding a compile for a minute; only with a shared cache),
-`SCCACHE_BASEDIRS` (separated by `;` on Windows, `:` elsewhere),
+`SCCACHE_BASEDIRS` (separated by `;` on Windows, `:` elsewhere), and `CARGO_HOME` (its value when set, else `$HOME/.cargo`, in the
+Windows form from `cygpath -w` there; always exported, and always one of the base directories),
 `SCCACHE_SERVER_PORT` (the runner's `FF_SCCACHE_PORT` when the installer set one, which is how two runners on one machine
 get different servers; else 4300 plus a hash of the runner's name modulo 500, which can collide, and then the second job finds the port held and builds without a cache), `SCCACHE_IDLE_TIMEOUT=1800` and `SCCACHE_ERROR_LOG`. When both the disk and the server are on, also
 `SCCACHE_MULTILEVEL_CHAIN=disk,webdav` and `SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=ignore`; with one level they are left unset
