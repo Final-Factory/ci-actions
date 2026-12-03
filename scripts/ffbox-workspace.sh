@@ -71,7 +71,7 @@ if [ "$VERB" = save ]; then
   while IFS= read -r p; do
     [ -n "$p" ] && args+=("--exclude=$p")
   done <<< "${EXCLUDE:-}"
-  "$ws" save "$key@$SCOPE.tar" "${args[@]}"
+  "$ws" save "$key@$SCOPE.tar" ${args[@]+"${args[@]}"}
   exit 0
 fi
 

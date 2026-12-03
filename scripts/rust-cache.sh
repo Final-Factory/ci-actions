@@ -21,16 +21,27 @@
 #   - Writing is a push to refs/heads/main, and only then: the server grants writes to that ref alone,
 #     whatever a repository's default branch is, and the client asks for no more. On the server that is proven
 #     with the job's GitHub OIDC token (audience ffcompilecache), exchanged at $server/v1/token for a
-#     short-lived write token, which is masked before anything can print it and handed to the sccache
-#     server started here, in that process's environment alone: never in GITHUB_ENV, so a later step's
-#     build.rs or proc macro cannot read it. The later steps are told the server is READ_ONLY, so a server
-#     sccache restarts on its own (one that died) runs read-only. No token (the job lacks `permissions: id-token: write`, or the server refuses):
-#     the server is read-only for this job. The local disk is read-write only when the job may write.
+#     short-lived write token, which is masked before anything can print it. The token is not in GITHUB_ENV
+#     and not in the sccache server's environment either (a same-user child compile can read a process's
+#     environment: /proc/PID/environ, macOS KERN_PROCARGS2). It goes into a temporary sccache config file
+#     (SCCACHE_CONF, mode 600, under RUNNER_TEMP) that exists only while `sccache --start-server` runs and is
+#     deleted the moment that returns, whatever the outcome; the server reads it at startup and keeps the
+#     token in its memory. Until then a process of the same user could read the file, which is why it is kept
+#     that short. The server started this way gets its WebDAV settings from that file alone (sccache lets the
+#     SCCACHE_WEBDAV_* variables replace the file's section, so they are unset for that one process). The
+#     later steps are told the server is READ_ONLY with no token, so a server sccache restarts on its own
+#     (one that died) runs read-only. No token (the job lacks `permissions: id-token: write`, or the server
+#     refuses, or the file cannot be written): the server is read-only for this job. The local disk is
+#     read-write only when the job may write.
 #   - Everything else is exported to the job's later steps through GITHUB_ENV, and to the sccache server
 #     started here. The server's start is checked by the exit status of `sccache --start-server` itself
 #     (not by --show-stats, which exits 0 with zero counts when no server is running): a server that will
-#     not start (WebDAV refused, 503, stalled) clears RUSTC_WRAPPER for the later steps, so cargo runs
-#     rustc itself instead of calling a wrapper that fails every compile.
+#     not start (WebDAV refused, 503, stalled, its port held by something that does not answer) clears
+#     RUSTC_WRAPPER for the later steps, so cargo runs rustc itself instead of calling a wrapper that fails
+#     every compile. A start that succeeds sets FF_RUST_CACHE_ON=1, which `stop` looks for.
+#   - Every call of sccache has a time limit (run_limited below): 15 s for --start-server (sccache gives up
+#     on a server that does not come up after 10 s), 5 s for the others. A start that times out is a failure.
+#     SCCACHE_CACHE_READ_TIMEOUT_SECS=5 keeps a stalled cache read from holding a compile for a minute.
 #   - SCCACHE_MULTILEVEL_* is set only when both the disk and the server are on: sccache 0.20.1 takes a
 #     one-entry chain, but it behaves as the plain setting, which honours the read-only modes too.
 #   - The WebDAV endpoint is $server/cache with no trailing slash: sccache joins it to the key prefix with
@@ -38,11 +49,11 @@
 # stop: print the hits, misses and errors and stop the server. Run it with `if: always()`.
 #
 # Env (from action.yml): VERB (start|stop), SERVER (the cache address), LOCAL_DIR, LOCAL_GB, BASEDIRS (extra sccache base
-# directories, one per line). From the runner: GITHUB_EVENT_NAME,
+# directories, one per line). RUST_CACHE_START_SECS and RUST_CACHE_CALL_SECS (15 and 5) are for the tests. From the runner: GITHUB_EVENT_NAME,
 # GITHUB_REF, GITHUB_REPOSITORY, GITHUB_WORKSPACE, GITHUB_ENV, CARGO_HOME, RUNNER_OS, RUNNER_NAME,
 # RUNNER_TEMP, ACTIONS_ID_TOKEN_REQUEST_URL and ACTIONS_ID_TOKEN_REQUEST_TOKEN (present only when the job
 # has `id-token: write`), FFGHR_GIT_MIRROR (an FFBox runner without an address is route local). From the machine: FF_COMPILE_CACHE_URL, FF_COMPILE_CACHE_DIR,
-# FF_COMPILE_CACHE_GB, FF_SCCACHE.
+# FF_COMPILE_CACHE_GB, FF_SCCACHE. From the start step, for stop: FF_RUST_CACHE_ON.
 #
 # Never fails a job for a cache. Only a caller's mistake (an unknown verb) exits non-zero.
 # Plain bash and POSIX tools, so it runs in Git Bash on Windows as well as on macOS and Linux.
@@ -51,6 +62,33 @@ genv=${GITHUB_ENV:-/dev/null}
 
 say() { echo "rust-cache: $*"; }
 warn() { echo "::warning::rust-cache: $*"; }
+
+# run_limited SECONDS COMMAND [ARGS...]: run it, kill it if it is still going after SECONDS, and return its
+# status (143 or 137 after a kill). Plain bash with a watchdog subshell: no `timeout`, which macOS lacks.
+# The watchdog polls once a second so that it ends by itself once the command has.
+run_limited() {
+  local secs=$1 pid wd rc
+  shift
+  "$@" &
+  pid=$!
+  (
+    i=0
+    while [ "$i" -lt "$secs" ]; do
+      sleep 1
+      kill -0 "$pid" 2>/dev/null || exit 0
+      i=$((i + 1))
+    done
+    kill "$pid"
+    sleep 1
+    kill -9 "$pid"
+  ) >/dev/null 2>&1 &
+  wd=$!
+  { wait "$pid"; } 2>/dev/null
+  rc=$?
+  { kill "$wd"; wait "$wd"; } >/dev/null 2>&1
+  return $rc
+}
+startsecs=${RUST_CACHE_START_SECS:-15} callsecs=${RUST_CACHE_CALL_SECS:-5}
 
 case "${VERB:-}" in
   start|stop) ;;
@@ -65,11 +103,11 @@ fi
 [ -n "$scc" ] || scc=$(command -v sccache 2>/dev/null) || scc=
 
 if [ "$VERB" = stop ]; then
-  if [ -z "${SCCACHE_SERVER_PORT:-}" ] || [ -z "$scc" ]; then
+  if [ "${FF_RUST_CACHE_ON:-}" != 1 ] || [ -z "$scc" ]; then
     say "no compile cache was started; nothing to stop"; exit 0
   fi
-  "$scc" --show-stats 2>&1 | grep -iE 'hits|misses|errors'
-  "$scc" --stop-server >/dev/null 2>&1
+  run_limited "$callsecs" "$scc" --show-stats 2>&1 | grep -iE 'hits|misses|errors'
+  run_limited "$callsecs" "$scc" --stop-server >/dev/null 2>&1
   exit 0
 fi
 
@@ -173,9 +211,10 @@ if [ "$remote" = 1 ]; then
   setenv SCCACHE_WEBDAV_ENDPOINT "$server/cache"
   setenv SCCACHE_WEBDAV_KEY_PREFIX "$prefix"
   # Later steps see READ_ONLY and no token whatever this job may do; the server started below gets the
-  # real mode and the token in its own environment.
+  # token from a config file, read at its start.
   setenv SCCACHE_WEBDAV_RW_MODE READ_ONLY
   setenv SCCACHE_WEBDAV_DISABLE_CREATE_DIR true
+  setenv SCCACHE_CACHE_READ_TIMEOUT_SECS 5
 fi
 if [ -n "$ldir" ] && [ "$remote" = 1 ]; then
   setenv SCCACHE_MULTILEVEL_CHAIN disk,webdav
@@ -203,19 +242,48 @@ if [ "${RUNNER_OS:-}" = Windows ] && command -v cygpath >/dev/null 2>&1; then
 fi
 setenv RUSTC_WRAPPER "$wrapper"
 
+# The write token's temporary config file (see the header). Anything in a TOML string that could end it
+# early keeps the job read-only.
+conf=
+if [ -n "$wtoken" ]; then
+  conf=${RUNNER_TEMP:-${TMPDIR:-/tmp}}/sccache-conf-$$.toml
+  case "$server$prefix" in
+    *\"*|*\\*|*\'*) conf= ;;
+    *)
+      if ! ( umask 077; set -C; printf '[cache.webdav]\nendpoint = "%s/cache"\nkey_prefix = "%s"\ntoken = "%s"\ndisable_create_dir = true\n' \
+               "$server" "$prefix" "$wtoken" > "$conf" ) 2>/dev/null || ! chmod 600 "$conf" 2>/dev/null; then
+        rm -f "$conf" 2>/dev/null; conf=
+      fi ;;
+  esac
+  if [ -z "$conf" ]; then
+    wtoken=; rmode=READ_ONLY
+    say "the shared cache is read-only for this job: the token's config file could not be written"
+  else
+    trap 'rm -f "$conf"' EXIT
+  fi
+fi
+
 # A server left by an earlier job on this machine would still hold that job's settings, a write token
 # among them: replace it.
-"$scc" --stop-server >/dev/null 2>&1
-# The server's own environment is the only place the write token and READ_WRITE are. The exit status of
-# --start-server is the check: a WebDAV server that is refused, answers 503 or stalls fails its startup
-# check and the client exits non-zero, while --show-stats would exit 0 with zero counts either way.
+run_limited "$callsecs" "$scc" --stop-server >/dev/null 2>&1
+# The exit status of --start-server is the check: a WebDAV server that is refused, answers 503 or stalls
+# fails its startup check and the client exits non-zero (or is killed at its time limit), while --show-stats
+# would exit 0 with zero counts either way. With a token the server's WebDAV settings come from the config
+# file alone: sccache lets any SCCACHE_WEBDAV_* variable replace that section, so none may be set.
+started=0
 if (
-  if [ "$remote" = 1 ]; then
-    export SCCACHE_WEBDAV_RW_MODE="$rmode"
-    [ -n "$wtoken" ] && export SCCACHE_WEBDAV_TOKEN="$wtoken"
+  if [ -n "$conf" ]; then
+    unset SCCACHE_WEBDAV_ENDPOINT SCCACHE_WEBDAV_KEY_PREFIX SCCACHE_WEBDAV_RW_MODE \
+          SCCACHE_WEBDAV_DISABLE_CREATE_DIR SCCACHE_WEBDAV_TOKEN
+    export SCCACHE_CONF=$conf
   fi
-  exec "$scc" --start-server >/dev/null 2>&1
+  run_limited "$startsecs" "$scc" --start-server >/dev/null 2>&1
 ); then
+  started=1
+fi
+[ -n "$conf" ] && rm -f "$conf"
+if [ "$started" = 1 ]; then
+  printf 'FF_RUST_CACHE_ON=1\n' >> "$genv"
   lsum=none rsum=none
   [ -n "$ldir" ] && lsum="$ldir ($mode)"
   [ "$remote" = 1 ] && rsum="$server ($rmode)"
@@ -224,6 +292,6 @@ else
   # Later steps get an empty wrapper: cargo runs rustc itself.
   printf 'RUSTC_WRAPPER=\n' >> "$genv"
   warn "the sccache server did not start (see ${SCCACHE_ERROR_LOG:-its error log}); building without a compile cache"
-  "$scc" --stop-server >/dev/null 2>&1
+  run_limited "$callsecs" "$scc" --stop-server >/dev/null 2>&1
 fi
 exit 0

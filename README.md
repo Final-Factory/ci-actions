@@ -98,23 +98,33 @@ its own loopback is `local` too, so `rust-cache` does nothing there: point it at
 - **Only a push to `main` writes** (the event is `push` and the ref is `refs/heads/main`, whatever the repository's default
   branch is; the server grants writes to nothing else). Everything else, pull requests included, only reads. The
   write is proven with the job's GitHub OIDC token (audience `ffcompilecache`), which `start` exchanges at
-  `$server/v1/token` for a short-lived write token, masks, and hands only to the environment of the `--start-server`
-  process. It is not written to `GITHUB_ENV`, so later steps (`build.rs`, proc macros) cannot read it; they see
-  `SCCACHE_WEBDAV_RW_MODE=READ_ONLY`, so an sccache that restarts on its own runs read-only. The job must grant
+  `$server/v1/token` for a short-lived write token and masks. The token is not in `GITHUB_ENV`, and not in the sccache
+  server's environment either, which a compile the server runs (`build.rs`, a proc macro) could read as the same user
+  (`/proc/PID/environ`, macOS `KERN_PROCARGS2`). It goes into a temporary sccache config file (`SCCACHE_CONF`, mode 600,
+  under `RUNNER_TEMP`) that exists only while `sccache --start-server` runs; the server reads it at startup and the file
+  is deleted as soon as the start returns, whatever the outcome (checked with sccache 0.20.1: the server still sends the
+  token afterwards, and its environment holds only the file's path). A process of the same user could read the file during
+  that start, a fraction of a second before any build step runs, and the token itself stays in the server's memory. The
+  later steps see `SCCACHE_WEBDAV_RW_MODE=READ_ONLY` and no token, so an sccache that restarts on its own runs read-only. The job must grant
   `permissions: id-token: write` for that; without it, or if the server refuses, the shared cache is read-only for the job.
   The local disk is read-write on that same push and read-only otherwise.
 - **Keys never cross repositories.** `SCCACHE_WEBDAV_KEY_PREFIX` is `<owner>_<repo>` of the job's repository.
 
 `start` sets, for the later steps and for the sccache server it starts: `RUSTC_WRAPPER`, `SCCACHE_DIR`,
-`SCCACHE_CACHE_SIZE`, `SCCACHE_LOCAL_RW_MODE`, `SCCACHE_WEBDAV_ENDPOINT` (`$server/cache`, no trailing slash), `SCCACHE_WEBDAV_KEY_PREFIX`, `SCCACHE_WEBDAV_RW_MODE` (always `READ_ONLY` in `GITHUB_ENV`; a writing job starts the server with `READ_WRITE` and `SCCACHE_WEBDAV_TOKEN` in that process alone),
-`SCCACHE_WEBDAV_DISABLE_CREATE_DIR`,
+`SCCACHE_CACHE_SIZE`, `SCCACHE_LOCAL_RW_MODE`, `SCCACHE_WEBDAV_ENDPOINT` (`$server/cache`, no trailing slash), `SCCACHE_WEBDAV_KEY_PREFIX`, `SCCACHE_WEBDAV_RW_MODE` (always `READ_ONLY` in `GITHUB_ENV`; a writing job starts the server with its WebDAV settings and the token from the config file above, with no `SCCACHE_WEBDAV_*` variable set, because sccache lets those replace the file's section),
+`SCCACHE_WEBDAV_DISABLE_CREATE_DIR`, `SCCACHE_CACHE_READ_TIMEOUT_SECS=5` (a stalled cache read stops holding a compile for a minute; only with a shared cache),
 `SCCACHE_BASEDIRS` (separated by `;` on Windows, `:` elsewhere),
-`SCCACHE_SERVER_PORT` (4300 plus a hash of the runner's name modulo 500, so runners on one machine do not share a
-server), `SCCACHE_IDLE_TIMEOUT=0` and `SCCACHE_ERROR_LOG`. When both the disk and the server are on, also
+`SCCACHE_SERVER_PORT` (4300 plus a hash of the runner's name modulo 500: two runners on one machine can collide, and then
+share a server, whatever mode the other job started it in; `start` replaces the server first, and the time limits below
+keep a held port from hanging a job), `SCCACHE_IDLE_TIMEOUT=0` and `SCCACHE_ERROR_LOG`. When both the disk and the server are on, also
 `SCCACHE_MULTILEVEL_CHAIN=disk,webdav` and `SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=ignore`; with one level they are left unset
 (sccache 0.20.1 takes a one-entry chain, but it behaves as the plain setting, and the plain read-only modes work). Whether the server started is the exit status of `sccache --start-server` (`--show-stats` exits 0 with zero stats when no
-server runs, so it proves nothing). If it fails (WebDAV answering 503, stalling, refused), `RUSTC_WRAPPER` is cleared in
-`GITHUB_ENV` and the server is stopped, so cargo runs `rustc` itself. `scripts/rust-cache.sh` is the implementation; `scripts/test-rust-cache.sh` tests it offline
+server runs, so it proves nothing). If it fails (a WebDAV-only cache that answers 503, stalls or is refused, or a port
+held by something that never answers), `RUSTC_WRAPPER` is cleared in `GITHUB_ENV` and the server is stopped, so cargo runs
+`rustc` itself. With a disk cache as well, a 503 does not fail the start (the failures are ignored), and the wrapper
+is kept. Every call of sccache has a time limit, 15 s for `--start-server` (sccache itself gives up after 10 s) and 5 s
+for the others; a start that times out counts as failed. A start that worked sets `FF_RUST_CACHE_ON=1`, and `stop`
+prints the stats only then. `scripts/rust-cache.sh` is the implementation; `scripts/test-rust-cache.sh` tests it offline
 against a fake sccache and curl.
 
 ## Rules for changing this repository
