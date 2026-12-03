@@ -1,0 +1,44 @@
+name: Rust compile cache (portable)
+description: >
+  Put sccache in front of rustc for the job: a local disk cache and, when the address names one on the
+  network, the shared compile cache server. The route is picked by the cache address: a localhost one
+  (FFBox runners are given one) is the host's folder cache, whose workspace entry already holds the warm
+  target directory, so this does nothing there; a network address is the shared server; none is the local
+  disk alone. Everyone reads; only a push to main writes: sccache itself only ever reads the shared server,
+  and `stop` uploads the entries the push's own build added, from a folder of the job's own that holds nothing a
+  pull request wrote, then copies them into the machine's cache folder (the job needs `permissions: id-token:
+  write` on that push). A machine with neither a cache folder nor a reachable server builds as it always did.
+  Never fails a job for a cache.
+inputs:
+  verb:
+    description: "start (before the first cargo step) or stop (at the end, always with `if: always()`): print the cache's hits and misses, stop the sccache this job started and, on a push to main, upload the job's new cache entries to the shared server and copy them into the machine's cache folder."
+    required: true
+  server:
+    description: "The cache address, http://host:port. Empty: the runner's FF_COMPILE_CACHE_URL, set per machine by FF Factory's installer; neither: no shared cache. A localhost address (or none on an FFBox runner) means the host's folder cache: nothing to do here."
+    default: ''
+  local-dir:
+    description: "start: the local cache folder. Empty: the runner's FF_COMPILE_CACHE_DIR; neither: no local cache."
+    default: ''
+  local-gb:
+    description: "start: the local cache's size limit in GB. Empty: the runner's FF_COMPILE_CACHE_GB, else 10."
+    default: ''
+  basedirs:
+    description: "start: folders to add to the ones sccache treats as the root of a path (the workspace, CARGO_HOME and the runner's temp folder are always there), one per line; each must be an absolute path (sccache refuses a relative one, and the cache is then off for the job)."
+    default: ''
+  upload-seconds:
+    description: "stop, on a push to main: the most the upload of new cache entries may take, in seconds. Default 120."
+    default: '120'
+runs:
+  using: composite
+  steps:
+    # Every input through the environment, never pasted into the script. The event, the ref and the
+    # repository come from the runner's own GITHUB_* variables.
+    - shell: bash
+      env:
+        VERB: ${{ inputs.verb }}
+        SERVER: ${{ inputs.server }}
+        LOCAL_DIR: ${{ inputs.local-dir }}
+        LOCAL_GB: ${{ inputs.local-gb }}
+        BASEDIRS: ${{ inputs.basedirs }}
+        UPLOAD_SECONDS: ${{ inputs.upload-seconds }}
+      run: '"$GITHUB_ACTION_PATH/../scripts/rust-cache.sh"'

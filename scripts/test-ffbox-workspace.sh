@@ -60,6 +60,30 @@ check "names <key>@<scope>.tar, with each exclude" "$(args)" \
 run VERB=save SCOPE=s FFGHR_GIT_MIRROR=git://m/x.git REF_NAME=main >/dev/null
 check "no excludes: the name alone" "$(args)" "main@s.tar"
 
+echo "the route, by the cache address (w7864)"
+M=git://m/x.git
+check "a localhost address on FFBox: the host's folder cache" "$(run VERB=restore SCOPE=s FFGHR_GIT_MIRROR=$M REF_NAME=main SERVER=http://127.0.0.1:8791 FF_COMPILE_CACHE_URL=)" 0
+check "  ffbox=true" "$(out ffbox)" true
+check "  and it restores" "$(args)" "s main"
+run VERB=save SCOPE=s FFGHR_GIT_MIRROR=$M REF_NAME=main SERVER=http://localhost FF_COMPILE_CACHE_URL= >/dev/null
+check "  and saves" "$(args)" "main@s.tar"
+run VERB=restore SCOPE=s FFGHR_GIT_MIRROR=$M REF_NAME=main SERVER= FF_COMPILE_CACHE_URL='http://[::1]:8791' >/dev/null
+check "the runner's FF_COMPILE_CACHE_URL when the input is empty" "$(out ffbox) $(args)" "true s main"
+for a in http://192.168.51.250:8791 https://cache.lan http://127.0.0.1.evil.com http://localhost.example 'http://user@127.0.0.1@evil' ftp://localhost; do
+  check "FFBox with $a: exits 0" "$(run VERB=restore SCOPE=s FFGHR_GIT_MIRROR=$M REF_NAME=main SERVER="$a" FF_COMPILE_CACHE_URL=)" 0
+  check "  says ffbox=false" "$(out ffbox)" false
+  check "  runs nothing" "$(args)" ""
+done
+run VERB=save SCOPE=s FFGHR_GIT_MIRROR=$M REF_NAME=main SERVER=http://192.168.51.250:8791 FF_COMPILE_CACHE_URL= >/dev/null
+check "a network address: save does nothing either" "$(out ffbox) [$(args)]" "false []"
+run VERB=restore SCOPE=s FFGHR_GIT_MIRROR=$M REF_NAME=main SERVER=http://192.168.51.250:8791 FF_COMPILE_CACHE_URL=http://127.0.0.1:1 >/dev/null
+check "the input beats the runner's address" "$(out ffbox)" false
+run VERB=restore SCOPE=s FFGHR_GIT_MIRROR=$M REF_NAME=main SERVER= FF_COMPILE_CACHE_URL=http://192.168.51.250:8791 >/dev/null
+check "a network address from the runner's config: nothing" "$(out ffbox) [$(args)]" "false []"
+run VERB=restore SCOPE=s FFGHR_GIT_MIRROR= REF_NAME=main SERVER=http://127.0.0.1:8791 FF_COMPILE_CACHE_URL= >/dev/null
+check "a localhost address off FFBox (no mirror variable): nothing, as ever" "$(out ffbox) [$(args)]" "false []"
+check "the caller's mistakes still fail first" "$(run VERB=keep SCOPE=s FFGHR_GIT_MIRROR=$M SERVER=http://192.168.51.250:8791)" 2
+
 echo "a failing image step never fails the job"
 # shellcheck disable=SC2016  # the fake script's own $1, written literally
 printf '#!/usr/bin/env bash\n[ "$1" = branch-key ] && { echo main; exit 0; }\nexit 1\n' > "$tmp/ws"
