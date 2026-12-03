@@ -25,6 +25,7 @@ jobs:
 | `playwright` (`browsers`, `working-directory`, `with-deps`) | checks the baked browsers are for this `@playwright/test`; a mismatch fails, naming the line to bump | `npx playwright install [--with-deps] <browsers>` |
 | `upload` (`name`, `path`, `retention-days`) | `ffbox-handoff`: hands the zip and the job's own credential to the host, which uploads it | `actions/upload-artifact` |
 | `workspace` (`verb`, `scope`, `branch`, `fallback`, `target`, `exclude`) | `restore` (before `checkout`, which keeps `clean: false`): unpacks the newest cache entry the host mounted for this pool, trying the job's branch, its pull request's base, then `fallback`; `save` (at the end): offers the workspace as `<branch>@<scope>.tar`, which the host keeps only from the repository's own `rebuild-caches.yml` on its default branch. The work and the branch key are the image's `/opt/ffghr/ffghr-workspace.sh`, one script for every repository (`scripts/ffbox-workspace.sh`) | nothing (a cold job) |
+| `rust-cache` (`verb`, `server`, `local-dir`, `local-gb`, `basedirs`) | nothing: FFBox jobs use the host's workspace cache, a local disk | `start`: sccache in front of rustc, with a local disk cache and the shared compile cache server when the machine can reach it; `stop`: prints its hits and misses. See below |
 
 **A pull request merged before its jobs start.** GitHub deletes the test merge (`refs/pull/N/merge`) once a pull request
 is merged or closed, so on FFBox a job still queued cannot fetch it. `checkout` then tests the pull request's head commit
@@ -33,7 +34,63 @@ ff-factory's vm-scripts plan does) sees only the head's last commit then; the pu
 merge.
 
 An FFBox runner is recognised by `FFGHR_GIT_MIRROR`, which only the FFBox host sets when it starts
-the container. Each action has an output `ffbox` saying which branch it took.
+the container. Each action but `rust-cache` has an output `ffbox` saying which branch it took.
+
+## The shared Rust compile cache (`rust-cache`)
+
+```yaml
+permissions:
+  contents: read
+  id-token: write      # only so a push to the default branch can prove itself to the cache server
+jobs:
+  build:
+    runs-on: ${{ vars.FF_LINUX_RUNNER || 'ffgithubrunners' }}
+    steps:
+      - uses: Final-Factory/ci-actions/checkout@v1
+      - uses: Final-Factory/ci-actions/rust-cache@v1
+        with: { verb: start }
+      - run: cargo build --locked
+      - uses: Final-Factory/ci-actions/rust-cache@v1
+        if: always()
+        with: { verb: stop }
+```
+
+`start` (before the first `cargo` step) puts [sccache](https://github.com/mozilla/sccache) in front of `rustc`: a local
+disk cache and, when the machine can reach one, the shared compile cache server (ffbox `ffcompilecache`). `stop` (at the
+end, `if: always()`) prints the hits, misses and errors and stops sccache. Neither ever fails a job for a cache; only an
+unknown `verb` does.
+
+| Input | |
+|---|---|
+| `verb` | `start` or `stop`. Required |
+| `server` | The shared cache, `http://host:port`. Empty: the runner's environment variable `FF_COMPILE_CACHE_URL`, which FF Factory's installer sets per machine. Neither: no shared cache. Nothing in this repository or in a workflow names an address, so a second cache on another network is a change to that machine's config, not to a workflow |
+| `local-dir` | The local cache folder. Empty: `FF_COMPILE_CACHE_DIR`; neither: no local cache |
+| `local-gb` | The local cache's size limit in GB. Empty: `FF_COMPILE_CACHE_GB`, else 10 |
+| `basedirs` | More folders to treat as the root of a path, one per line. The workspace, `CARGO_HOME` and the runner's temp folder are always in, so the same crate at another path is the same cache key |
+
+`FF_SCCACHE` (also from the installer) is the sccache to run, else the one on `PATH`; with neither, `start` does nothing.
+
+- **FFBox runners do nothing.** They are recognised by `FFGHR_GIT_MIRROR`, and keep using the host's workspace cache
+  (`workspace`), a local disk, so they get no slower.
+- **A machine off the cache's network builds as it always did.** `start` probes `$server/v1/health` once (curl, 1 second to
+  connect, 2 in all, no retry); an unreachable address costs the job about a second, then it carries on with the local
+  cache alone, or none.
+- **Only a push to the repository's default branch writes.** Everything else, pull requests included, only reads. The
+  write is proven with the job's GitHub OIDC token (audience `ffcompilecache`), which `start` exchanges at
+  `$server/v1/token` for a short-lived write token, masks, and hands only to sccache. The job must grant
+  `permissions: id-token: write` for that; without it, or if the server refuses, the shared cache is read-only for the job.
+  The local disk is read-write on that same push and read-only otherwise.
+- **Keys never cross repositories.** `SCCACHE_WEBDAV_KEY_PREFIX` is `<owner>_<repo>` of the job's repository.
+
+`start` sets, for the later steps and for the sccache server it starts: `RUSTC_WRAPPER`, `SCCACHE_DIR`,
+`SCCACHE_CACHE_SIZE`, `SCCACHE_LOCAL_RW_MODE`, `SCCACHE_MULTILEVEL_CHAIN` (`disk,webdav`, or the one there is),
+`SCCACHE_WEBDAV_ENDPOINT` (`$server/cache/`), `SCCACHE_WEBDAV_KEY_PREFIX`, `SCCACHE_WEBDAV_RW_MODE`,
+`SCCACHE_WEBDAV_TOKEN` (a writing job only), `SCCACHE_WEBDAV_DISABLE_CREATE_DIR`,
+`SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=ignore`, `SCCACHE_BASEDIRS` (separated by `;` on Windows, `:` elsewhere),
+`SCCACHE_SERVER_PORT` (4300 plus a hash of the runner's name modulo 500, so runners on one machine do not share a
+server), `SCCACHE_IDLE_TIMEOUT=0` and `SCCACHE_ERROR_LOG`. If the sccache server will not start, `RUSTC_WRAPPER` is cleared
+so cargo runs `rustc` itself. `scripts/rust-cache.sh` is the implementation; `scripts/test-rust-cache.sh` tests it offline
+against a fake sccache and curl.
 
 ## Rules for changing this repository
 

@@ -1,0 +1,37 @@
+name: Rust compile cache (portable)
+description: >
+  Put sccache in front of rustc for the job: a local disk cache and, when the machine is on a network
+  that has one, the shared compile cache server. Everyone reads; only a push to the repository's
+  default branch writes. An FFBox runner uses the host's workspace cache instead and does nothing here,
+  and a machine with neither a cache folder nor a reachable server builds as it always did. Never fails
+  a job for a cache.
+inputs:
+  verb:
+    description: "start (before the first cargo step) or stop (at the end, `if: always()`): print the cache's hits and misses and stop sccache."
+    required: true
+  server:
+    description: "The compile cache server, http://host:port. Empty: the runner's FF_COMPILE_CACHE_URL, set per machine by FF Factory's installer; neither: no remote cache."
+    default: ''
+  local-dir:
+    description: "start: the local cache folder. Empty: the runner's FF_COMPILE_CACHE_DIR; neither: no local cache."
+    default: ''
+  local-gb:
+    description: "start: the local cache's size limit in GB. Empty: the runner's FF_COMPILE_CACHE_GB, else 10."
+    default: ''
+  basedirs:
+    description: "start: folders to add to the ones sccache treats as the root of a path (the workspace, CARGO_HOME and the runner's temp folder are always there), one per line."
+    default: ''
+runs:
+  using: composite
+  steps:
+    # Every input through the environment, never pasted into the script. The event, the ref and the
+    # repository come from the runner's own GITHUB_* variables.
+    - shell: bash
+      env:
+        VERB: ${{ inputs.verb }}
+        SERVER: ${{ inputs.server }}
+        LOCAL_DIR: ${{ inputs.local-dir }}
+        LOCAL_GB: ${{ inputs.local-gb }}
+        BASEDIRS: ${{ inputs.basedirs }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      run: '"$GITHUB_ACTION_PATH/../scripts/rust-cache.sh"'

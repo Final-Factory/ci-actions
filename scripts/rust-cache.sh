@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# rust-cache.sh -- the rust-cache action's one step: put sccache in front of rustc with a local disk
+# cache and, when the machine can reach one, the shared compile cache server (ffbox ffcompilecache).
+#
+# w7864. The decisions (lothsahn): only CI builds of merged main may write, everything else only reads;
+# a worker that cannot reach the server "should just fall back to doing a build as they would when the
+# cache is not available"; the server's address is a parameter, "passed in via a config in the worker",
+# so nothing here names one: the `server` input, else the runner's FF_COMPILE_CACHE_URL (set per
+# machine by FF Factory's installer). A second cache on another network is a change to that config.
+#
+# start:
+#   - An FFBox runner (FFGHR_GIT_MIRROR, set only by the FFBox host) does nothing: its jobs use the host's
+#     workspace cache, a local disk, and must not get slower.
+#   - sccache is FF_SCCACHE (the installer's copy), else the one on PATH; none: nothing.
+#   - The server is probed once with one short curl (1 s to connect, 2 s in all, no retry): an address
+#     that is not on this network costs a job at most two seconds, then the job carries on with the local
+#     cache alone, or with none.
+#   - Writing is a push to the repository's default branch, and only then. On the server that is proven
+#     with the job's GitHub OIDC token (audience ffcompilecache), exchanged at $server/v1/token for a
+#     short-lived write token, which is masked before anything can print it and handed to sccache only in
+#     the environment. No token (the job lacks `permissions: id-token: write`, or the server refuses):
+#     the server is read-only for this job. The local disk is read-write only when the job may write.
+#   - Everything is exported to the job's later steps through GITHUB_ENV, and to the sccache server
+#     started here, which is checked; a server that will not start clears RUSTC_WRAPPER so cargo is not
+#     left calling a wrapper that fails every compile.
+# stop: print the hits, misses and errors and stop the server. Run it with `if: always()`.
+#
+# Env (from action.yml): VERB (start|stop), SERVER, LOCAL_DIR, LOCAL_GB, BASEDIRS (extra sccache base
+# directories, one per line), DEFAULT_BRANCH (the repository's). From the runner: GITHUB_EVENT_NAME,
+# GITHUB_REF, GITHUB_REPOSITORY, GITHUB_WORKSPACE, GITHUB_ENV, CARGO_HOME, RUNNER_OS, RUNNER_NAME,
+# RUNNER_TEMP, ACTIONS_ID_TOKEN_REQUEST_URL and ACTIONS_ID_TOKEN_REQUEST_TOKEN (present only when the job
+# has `id-token: write`), FFGHR_GIT_MIRROR. From the machine: FF_COMPILE_CACHE_URL, FF_COMPILE_CACHE_DIR,
+# FF_COMPILE_CACHE_GB, FF_SCCACHE.
+#
+# Never fails a job for a cache. Only a caller's mistake (an unknown verb) exits non-zero.
+# Plain bash and POSIX tools, so it runs in Git Bash on Windows as well as on macOS and Linux.
+set -uo pipefail
+genv=${GITHUB_ENV:-/dev/null}
+
+say() { echo "rust-cache: $*"; }
+warn() { echo "::warning::rust-cache: $*"; }
+
+case "${VERB:-}" in
+  start|stop) ;;
+  *) echo "::error::rust-cache: verb must be start or stop, not '${VERB:-}'"; exit 2 ;;
+esac
+
+# The sccache to run: the installer's, else the one on PATH.
+scc=
+if [ -n "${FF_SCCACHE:-}" ]; then
+  if [ -x "$FF_SCCACHE" ]; then scc=$FF_SCCACHE; else warn "FF_SCCACHE ($FF_SCCACHE) is not executable"; fi
+fi
+[ -n "$scc" ] || scc=$(command -v sccache 2>/dev/null) || scc=
+
+if [ "$VERB" = stop ]; then
+  if [ -z "${SCCACHE_SERVER_PORT:-}" ] || [ -z "$scc" ]; then
+    say "no compile cache was started; nothing to stop"; exit 0
+  fi
+  "$scc" --show-stats 2>&1 | grep -iE 'hits|misses|errors'
+  "$scc" --stop-server >/dev/null 2>&1
+  exit 0
+fi
+
+if [ -n "${FFGHR_GIT_MIRROR:-}" ]; then
+  say "an FFBox runner: its jobs use the host's workspace cache; no compile cache to set up"; exit 0
+fi
+if [ -z "$scc" ]; then
+  say "no sccache here (FF_SCCACHE, or on PATH); building without a compile cache"; exit 0
+fi
+
+# Values that go into a curl config on stdin or into GITHUB_ENV are checked first: a line break or a
+# quote would write a second setting.
+safe() { case "$1" in ''|*[!A-Za-z0-9._~+/=-]*) return 1 ;; esac; }
+# setenv NAME VALUE: for the sccache server started below and for the job's later steps.
+setenv() {
+  case "$2" in *$'\n'*|*$'\r'*) warn "$1 has a line break; not set"; return 1 ;; esac
+  export "$1=$2"
+  printf '%s=%s\n' "$1" "$2" >> "$genv"
+}
+
+# The write rule: a push to the repository's default branch.
+write=0
+if [ "${GITHUB_EVENT_NAME:-}" = push ] && [ -n "${DEFAULT_BRANCH:-}" ] \
+   && [ "${GITHUB_REF:-}" = "refs/heads/$DEFAULT_BRANCH" ]; then
+  write=1
+fi
+
+# The remote cache: one probe, no retry.
+server=${SERVER:-${FF_COMPILE_CACHE_URL:-}}
+while [ "${server%/}" != "$server" ]; do server=${server%/}; done
+remote=0 wtoken=
+if [ -n "$server" ]; then
+  case "$server" in
+    http://*|https://*)
+      prefix=${GITHUB_REPOSITORY:-}; prefix=${prefix//\//_}
+      if [ -z "$prefix" ]; then
+        warn "no GITHUB_REPOSITORY to key the shared cache by; not using it"
+      elif curl -fs --connect-timeout 1 --max-time 2 "$server/v1/health" >/dev/null 2>&1; then
+        remote=1
+      else
+        say "the compile cache server ($server) is not reachable from here; carrying on without it"
+      fi ;;
+    *) warn "the compile cache server '$server' is not an http(s) address; not using it" ;;
+  esac
+fi
+
+if [ "$remote" = 1 ] && [ "$write" = 1 ]; then
+  if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+    say "the shared cache is read-only for this job: it has no OIDC token (grant 'permissions: id-token: write')"
+  elif ! safe "$ACTIONS_ID_TOKEN_REQUEST_TOKEN"; then
+    say "the shared cache is read-only for this job: the OIDC request token is not one this action can pass on"
+  else
+    # Both tokens go through curl's config on stdin, never its arguments, and are masked the moment
+    # they are known.
+    resp=$(printf 'header = "Authorization: Bearer %s"\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+           | curl -fs --max-time 5 -K - "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=ffcompilecache" 2>/dev/null) || resp=
+    jwt=$(printf '%s' "$resp" | sed -n 's/.*"value"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+    if safe "$jwt"; then
+      echo "::add-mask::$jwt"
+      resp=$(printf 'header = "Content-Type: text/plain"\ndata-binary = "%s"\n' "$jwt" \
+             | curl -fs --max-time 5 -K - "$server/v1/token" 2>/dev/null) || resp=
+      t=$(printf '%s' "$resp" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+      if safe "$t"; then
+        echo "::add-mask::$t"
+        wtoken=$t
+      fi
+    fi
+    [ -n "$wtoken" ] || say "the shared cache is read-only for this job: the server did not grant a write token"
+  fi
+fi
+
+# The local cache.
+ldir=${LOCAL_DIR:-${FF_COMPILE_CACHE_DIR:-}}
+if [ -n "$ldir" ] && ! mkdir -p "$ldir" 2>/dev/null; then
+  warn "cannot create the local compile cache folder '$ldir'; not using it"; ldir=
+fi
+
+if [ -z "$ldir" ] && [ "$remote" = 0 ]; then
+  say "no local cache folder and no reachable server; building without a compile cache"; exit 0
+fi
+
+gb=${LOCAL_GB:-${FF_COMPILE_CACHE_GB:-10}}
+case "$gb" in ''|*[!0-9]*) warn "local-gb '$gb' is not a whole number; using 10"; gb=10 ;; esac
+
+mode=READ_ONLY; [ "$write" = 1 ] && mode=READ_WRITE
+chain=
+if [ -n "$ldir" ]; then
+  setenv SCCACHE_DIR "$ldir"
+  setenv SCCACHE_CACHE_SIZE "${gb}G"
+  setenv SCCACHE_LOCAL_RW_MODE "$mode"
+  chain=disk
+fi
+rmode=READ_ONLY
+if [ "$remote" = 1 ]; then
+  [ -n "$wtoken" ] && rmode=READ_WRITE
+  setenv SCCACHE_WEBDAV_ENDPOINT "$server/cache/"
+  setenv SCCACHE_WEBDAV_KEY_PREFIX "$prefix"
+  setenv SCCACHE_WEBDAV_RW_MODE "$rmode"
+  [ -n "$wtoken" ] && setenv SCCACHE_WEBDAV_TOKEN "$wtoken"
+  setenv SCCACHE_WEBDAV_DISABLE_CREATE_DIR true
+  chain=${chain:+$chain,}webdav
+fi
+setenv SCCACHE_MULTILEVEL_CHAIN "$chain"
+setenv SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY ignore
+
+# Paths under these count as relative, so the same crate at another workspace path is the same key.
+sep=:; [ "${RUNNER_OS:-}" = Windows ] && sep=';'
+bd=
+addbd() { [ -n "$1" ] || return 0; bd=${bd:+$bd$sep}$1; }
+addbd "${GITHUB_WORKSPACE:-}"; addbd "${CARGO_HOME:-}"; addbd "${RUNNER_TEMP:-}"
+while IFS= read -r p; do addbd "${p%$'\r'}"; done <<< "${BASEDIRS:-}"
+setenv SCCACHE_BASEDIRS "$bd"
+
+# One sccache server per runner on a machine that has several, on a port the runner's name picks.
+rn=${RUNNER_NAME:-$(hostname 2>/dev/null)}
+sum=$(printf '%s' "$rn" | cksum | cut -d' ' -f1)
+setenv SCCACHE_SERVER_PORT $((4300 + sum % 500))
+setenv SCCACHE_IDLE_TIMEOUT 0
+setenv SCCACHE_ERROR_LOG "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/sccache-error.log"
+
+wrapper=$scc
+if [ "${RUNNER_OS:-}" = Windows ] && command -v cygpath >/dev/null 2>&1; then
+  wrapper=$(cygpath -m "$scc")
+fi
+setenv RUSTC_WRAPPER "$wrapper"
+
+# A server left by an earlier job on this machine would still hold that job's settings, a write token
+# among them: replace it.
+"$scc" --stop-server >/dev/null 2>&1
+"$scc" --start-server >/dev/null 2>&1
+if "$scc" --show-stats >/dev/null 2>&1; then
+  lsum=none rsum=none
+  [ -n "$ldir" ] && lsum="$ldir ($mode)"
+  [ "$remote" = 1 ] && rsum="$server ($rmode)"
+  say "sccache is on: local $lsum, shared $rsum"
+else
+  # Later steps get an empty wrapper: cargo runs rustc itself.
+  printf 'RUSTC_WRAPPER=\n' >> "$genv"
+  warn "the sccache server did not start; building without a compile cache"
+  "$scc" --stop-server >/dev/null 2>&1
+fi
+exit 0
