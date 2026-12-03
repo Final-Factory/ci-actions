@@ -65,7 +65,7 @@
 #     environment, which holds every SCCACHE_* setting the job needs, so a long gap in a job is harmless.
 #   - Every call of sccache has a time limit (run_limited below): 15 s for --start-server (sccache gives up
 #     on a server that does not come up after 10 s), 5 s for the others. A start that times out is a failure.
-#     SCCACHE_CACHE_READ_TIMEOUT_SECS=5 keeps a stalled cache read from holding a compile for a minute.
+#     SCCACHE_CACHE_READ_TIMEOUT_SECS=3 keeps a stalled cache read from holding a compile for a minute.
 #   - SCCACHE_MULTILEVEL_* is set only when both the disk and the server are on: sccache 0.20.1 takes a
 #     one-entry chain, but it behaves as the plain setting, which honours the read-only modes too.
 #   - The WebDAV endpoint is $server/cache with no trailing slash: sccache joins it to the key prefix with
@@ -242,7 +242,7 @@ upload_files() {
   fi
   awk '$1 ~ /^2[0-9][0-9]$/ { print $2 }' "$heads" > "$have"
   present=$(wc -l < "$have" | tr -d ' ')
-  if [ -s "$have" ]; then awk -F'\t' 'NR == FNR { h[$0] = 1; next } !($2 in h)' "$have" "$cand" > "$todo"; else cp "$cand" "$todo"; fi
+  if [ -s "$have" ]; then awk -F'\t' 'NR == FNR { h[tolower($0)] = 1; next } !(tolower($2) in h)' "$have" "$cand" > "$todo"; else cp "$cand" "$todo"; fi
   printf '%s %s %s %s %s\n' "$up" "$present" "$big" "$fail" "$state" > "$cf"
   while IFS=$'\t' read -r f url; do
     printf 'header = "Authorization: Bearer %s"\n' "$tok" \
@@ -413,7 +413,12 @@ breaker_loop() {
     sleep "$every" & sp=$!
     wait "$sp"
     n=$((n + 1))
-    if curl -fs --connect-timeout 1 --max-time 2 "$server/v1/health" >/dev/null 2>&1; then fails=0; else fails=$((fails + 1)); fi
+    # Health alone misses a server whose storage stalls while /v1/health answers: also read the file
+    # sccache's own check reads (any HTTP answer within 2 s counts; 000 is a timeout or a refusal).
+    if curl -fs --connect-timeout 1 --max-time 2 "$server/v1/health" >/dev/null 2>&1 \
+      && [ "$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 1 --max-time 2 "$server/cache/$prefix/.sccache_check" 2>/dev/null)" != 000 ]; then
+      fails=0
+    else fails=$((fails + 1)); fi
     if [ "$fails" -ge 2 ]; then breaker_trip; return 0; fi
   done
 }

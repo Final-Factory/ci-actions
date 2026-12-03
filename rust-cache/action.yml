@@ -23,7 +23,7 @@ inputs:
     description: "start: the local cache's size limit in GB. Empty: the runner's FF_COMPILE_CACHE_GB, else 10."
     default: ''
   basedirs:
-    description: "start: folders to add to the ones sccache treats as the root of a path (the workspace, CARGO_HOME and the runner's temp folder are always there), one per line."
+    description: "start: folders to add to the ones sccache treats as the root of a path (the workspace, CARGO_HOME and the runner's temp folder are always there), one per line; each must be an absolute path (sccache refuses a relative one, and the cache is then off for the job)."
     default: ''
   upload-seconds:
     description: "stop, on a push to main: the most the upload of new cache entries may take, in seconds. Default 120."
