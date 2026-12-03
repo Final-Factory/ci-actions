@@ -5,8 +5,10 @@
 # w7864. The decisions (lothsahn): only CI builds of merged main may write, everything else only reads;
 # a worker that cannot reach the server "should just fall back to doing a build as they would when the
 # cache is not available"; the server's address is a parameter, "passed in via a config in the worker",
-# so nothing here names one: the `server` input, else the runner's FF_COMPILE_CACHE_URL (set per
-# machine by FF Factory's installer). A second cache on another network is a change to that config.
+# so nothing here names one: the `server` input, else the machine's FF_COMPILE_CACHE_URL (FF Factory's daemon
+# writes it, with the machine's other cache settings, to `<runner work folder>/.ff-compile-cache.env`, which
+# machine_config below reads; an environment variable of the same name wins). A second cache on another network
+# is a change to that config.
 #
 # The route is picked by the cache address (cache-route.sh): `local` (a localhost address, or none on an
 # FFBox runner, which is given a localhost one) is the host's folder cache, `lan` a cache server across the
@@ -97,8 +99,9 @@
 # GITHUB_WORKSPACE, GITHUB_ENV, CARGO_HOME, RUNNER_OS, RUNNER_NAME, RUNNER_TEMP, ACTIONS_ID_TOKEN_REQUEST_URL
 # and ACTIONS_ID_TOKEN_REQUEST_TOKEN (present only when the job has `id-token: write`), FFGHR_GIT_MIRROR (an
 # FFBox runner without an address is route local). From the machine: FF_COMPILE_CACHE_URL,
-# FF_COMPILE_CACHE_DIR, FF_COMPILE_CACHE_GB, FF_SCCACHE, FF_SCCACHE_PORT (the installer's unique port for this
-# runner's sccache server; else a hash of the runner's name). From the start step, for stop: FF_RUST_CACHE_ON,
+# FF_COMPILE_CACHE_DIR, FF_COMPILE_CACHE_GB, FF_SCCACHE, FF_SCCACHE_PORT (the daemon's unique port for this
+# runner's sccache server; else a hash of the runner's name), from the environment or, for those it does not
+# have, from `<dirname RUNNER_TEMP>/.ff-compile-cache.env` (machine_config). From the start step, for stop: FF_RUST_CACHE_ON,
 # FF_RUST_CACHE_UPLOAD, FF_RUST_CACHE_SERVER, FF_RUST_CACHE_COPY_TO, FF_RUST_CACHE_GB, and the SCCACHE_* it set.
 #
 # Never fails a job for a cache. Only a caller's mistake (an unknown verb) exits non-zero.
@@ -149,6 +152,43 @@ startsecs=${RUST_CACHE_START_SECS:-15} callsecs=${RUST_CACHE_CALL_SECS:-5} copys
 # Values that go into a curl config on stdin or into GITHUB_ENV are checked first: a line break or a
 # quote would write a second setting.
 safe() { case "$1" in ''|*[!A-Za-z0-9._~+/=-]*) return 1 ;; esac; }
+
+# The machine's compile-cache config, from the file FF Factory's daemon keeps in the runner's work folder
+# (`<work folder>/.ff-compile-cache.env`; the work folder is the parent of RUNNER_TEMP). It is read here, at the start
+# of every step, before anything below reads the FF_* names, so a change reaches the next job and nothing has to be
+# restarted. It is parsed, never sourced: KEY=value lines, only the five names below, a value is data (a `$(...)` in it
+# is text), and a name the environment already has is left alone, so an explicit env and the action's inputs win. A
+# missing or unreadable file is silent: no machine config. On Git Bash RUNNER_TEMP is a Windows path (V:\ffw\_work\_temp):
+# cygpath -u converts it, else the backslashes become slashes (which bash on Windows opens as they are).
+machine_config() {
+  local d f lines line k v got=
+  [ -n "${RUNNER_TEMP:-}" ] || return 0
+  d=$RUNNER_TEMP
+  case "$d" in
+    *\\*|[A-Za-z]:*) if command -v cygpath >/dev/null 2>&1; then d=$(cygpath -u "$d" 2>/dev/null) || d=$RUNNER_TEMP; fi; d=${d//\\//} ;;
+  esac
+  while [ "${d%/}" != "$d" ] && [ -n "${d%/}" ]; do d=${d%/}; done
+  case "$d" in */*) d=${d%/*} ;; *) return 0 ;; esac
+  f=$d/.ff-compile-cache.env
+  [ -f "$f" ] || return 0
+  lines=$(head -c 8192 "$f" 2>/dev/null) || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    case "$line" in *=*) ;; *) continue ;; esac
+    k=${line%%=*} v=${line#*=}
+    case "$k" in
+      FF_COMPILE_CACHE_URL|FF_COMPILE_CACHE_DIR|FF_COMPILE_CACHE_GB|FF_SCCACHE|FF_SCCACHE_PORT) ;;
+      *) continue ;;
+    esac
+    [ -n "$v" ] || continue
+    [ -z "${!k:-}" ] || continue
+    export "$k=$v"
+    got="$got $k"
+  done <<< "$lines"
+  [ -z "$got" ] || say "machine compile-cache config from $f:$got"
+  return 0
+}
+machine_config
 
 tmpd=${RUNNER_TEMP:-${TMPDIR:-/tmp}}
 
