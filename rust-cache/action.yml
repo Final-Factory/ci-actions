@@ -26,8 +26,8 @@ inputs:
     description: "start: folders to add to the ones sccache treats as the root of a path (the workspace, CARGO_HOME and the runner's temp folder are always there), one per line."
     default: ''
   upload-seconds:
-    description: "stop, on a push to main: the most the upload of new cache entries may take, in seconds. Default 300."
-    default: '300'
+    description: "stop, on a push to main: the most the upload of new cache entries may take, in seconds. Default 120."
+    default: '120'
 runs:
   using: composite
   steps:

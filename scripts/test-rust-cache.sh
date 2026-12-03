@@ -2,18 +2,21 @@
 # test-rust-cache.sh -- rust-cache.sh against a fake sccache and a fake curl. Offline.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-tmp=$(mktemp -d); lpid=; trap '[ -z "$lpid" ] || kill "$lpid" 2>/dev/null; rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d); lpid=; trap '[ -z "$lpid" ] || kill "$lpid" 2>/dev/null; killbrk; rm -rf "$tmp"' EXIT
 pass=0 fail=0
 check() { if [ "$2" = "$3" ]; then pass=$((pass + 1)); echo "  ok   $1"; else fail=$((fail + 1)); echo "  FAIL $1: got [$2], want [$3]"; fi; }
 
 mkdir -p "$tmp/bin" "$tmp/binc"
 # The fake sccache logs its arguments and keeps one bit of state, whether a server is up (scc.up). --start-server
-# records the environment it was started with, and fails when SCC_START_FAIL=1 (the server did not come up). SCC_HANG=<option> makes that call
-# never return, as one against a port held by something that does not answer would.
-# --show-stats prints stats, but as the real 0.20.1 does exits 0 with zero counts when no server is up.
+# records the environment it was started with (scc.env, first of all), and fails when SCC_START_FAIL=1 (the server did not come up).
+# SCC_HANG=<option> makes that call never return, as one against a port held by something that does not answer would.
+# --show-stats prints stats, but as the real 0.20.1 does exits 0 with zero counts when no server is up. With
+# --stats-format=json it prints what the real one does of the server's identity: its cache_location and basedirs, from the
+# environment of the last start (SCC_WHO=ours, the default), or another job's (foreign); none: it does not answer.
 cat > "$tmp/bin/sccache" <<'FAKE'
 #!/usr/bin/env bash
 echo "$*" >> "$TMPD/scc.log"
+[ "$1" = --start-server ] && env | grep -E '^(SCCACHE_|RUSTC_WRAPPER)' | sort > "$TMPD/scc.env"
 if [ "${SCC_HANG:-}" = "$1" ]; then
   # What MSYS keeps for a native process: its Windows pid, in /proc/PID/winpid (RUST_CACHE_PROC stands in for /proc).
   [ -n "${RUST_CACHE_PROC:-}" ] && { mkdir -p "$RUST_CACHE_PROC/$$"; echo 4242 > "$RUST_CACHE_PROC/$$/winpid"; }
@@ -22,16 +25,35 @@ fi
 case "$1" in
   --start-server)
     [ "${SCC_START_FAIL:-0}" = 1 ] && { echo "sccache: error: Server startup failed" >&2; exit 1; }
-    env | grep -E '^(SCCACHE_|RUSTC_WRAPPER)' | sort > "$TMPD/scc.env"
     [ "${SCC_DIES:-0}" = 1 ] || : > "$TMPD/scc.up" ;;
   --stop-server) rm -f "$TMPD/scc.up" ;;
   --show-stats)
     [ "${SCC_STATS_FAIL:-0}" = 1 ] && exit 1
-    if [ -e "$TMPD/scc.up" ]; then
-      printf 'Compile requests   12\nCache hits   9\nCache misses   3\nCache write errors   0\nCache location   fake\n'
-    else
-      printf 'Compile requests   0\nCache hits   0\nCache misses   0\nCache write errors   0\nCache location   \n'
-    fi ;;
+    case " $* " in
+      *" --stats-format=json "*)
+        case "${SCC_WHO:-ours}" in
+          none) exit 1 ;;
+          foreign) loc='Local disk: \"/other\"'; bd='"/other/"' ;;
+          *)
+            [ -e "$TMPD/scc.env" ] || exit 1
+            dir=$(sed -n 's/^SCCACHE_DIR=//p' "$TMPD/scc.env")
+            if grep -q '^SCCACHE_MULTILEVEL_CHAIN=' "$TMPD/scc.env"; then loc='Multi-level (2 levels)'
+            elif [ -n "$dir" ]; then loc="Local disk: \\\"$dir\\\""
+            else loc='Webdav, endpoint: http://x/cache'; fi
+            bd=; rest=$(sed -n 's/^SCCACHE_BASEDIRS=//p' "$TMPD/scc.env")
+            while [ -n "$rest" ]; do
+              p=${rest%%:*}; if [ "$p" = "$rest" ]; then rest=; else rest=${rest#*:}; fi
+              bd=${bd:+$bd,}\"$p/\"
+            done ;;
+        esac
+        printf '{"stats":{"compile_requests":0},"cache_location":"%s","basedirs":[%s],"max_cache_size":1}\n' "$loc" "$bd" ;;
+      *)
+        if [ -e "$TMPD/scc.up" ]; then
+          printf 'Compile requests   12\nCache hits   9\nCache misses   3\nCache write errors   0\nCache location   fake\n'
+        else
+          printf 'Compile requests   0\nCache hits   0\nCache misses   0\nCache write errors   0\nCache location   \n'
+        fi ;;
+    esac ;;
 esac
 exit 0
 FAKE
@@ -39,34 +61,51 @@ mkdir -p "$tmp/bincyg" "$tmp/binw" "$tmp/bincp"
 printf '#!/usr/bin/env bash\necho MINGW64_NT-10.0\n' > "$tmp/binw/uname"; chmod +x "$tmp/binw/uname"
 # shellcheck disable=SC2016  # the fake scripts expand their own variables
 printf '#!/usr/bin/env bash\necho "$*" >> "$TMPD/taskkill.log"\n' > "$tmp/bin/taskkill"; chmod +x "$tmp/bin/taskkill"
-printf '#!/usr/bin/env bash\nexec sleep 4\n' > "$tmp/bincp/cp"; chmod +x "$tmp/bincp/cp"
+# A cp that is killed half way: it has written part of the file, and then does not finish.
+# shellcheck disable=SC2016  # the fake script expands its own variables
+printf '#!/usr/bin/env bash\nprintf part > "${@: -1}"\nexec sleep 4\n' > "$tmp/bincp/cp"; chmod +x "$tmp/bincp/cp"
 # shellcheck disable=SC2016  # the fake script expands $2 itself
 printf '#!/usr/bin/env bash\necho "W:$2"\n' > "$tmp/bincyg/cygpath"; chmod +x "$tmp/bincyg/cygpath"
 # The fake curl logs its arguments, and its stdin when told to read a config from it; the answer comes from
 # the URL: health (HEALTH=1 up), the storage check (-w prints the HTTP status: CHECK=200 by default, 404, 503,
 # or stall for a curl that times out), the OIDC request (OIDC=1 granted), the token exchange (TOKEN=ok granted).
-# A HEAD (-fsI) succeeds for URLs containing HEAD_HAS. A PUT (-T file) is logged in put.log as "url bytes" and
-# fails when PUT_FAIL is "all" or a part of the URL; PUT_SLOW=1 makes it take 4 s.
+# The health probe fails while health.down exists, and for as many probes as health.fails counts down; HEALTH_SLOW=1 makes it
+# take 2 s. The HEADs come in one call with the URLs in the config on stdin (-I, -w): each gets a line "200 url" when it
+# contains HEAD_HAS, else "404 url"; HEAD_EXIT=7 or 28 makes the call end with that status and no output. A PUT (-T file)
+# is logged in put.log as "url bytes" and fails (with status PUT_RC, 22 unless set) when PUT_FAIL is "all" or a part of the
+# URL; PUT_SLOW=1 makes it take 4 s.
 cat > "$tmp/bin/curl" <<'FAKE'
 #!/usr/bin/env bash
 echo "$*" >> "$TMPD/curl.log"
 for a in "$@"; do last=$a; done
-case " $* " in *" -K - "*) cat >> "$TMPD/curl.stdin" ;; esac
+in=
+case " $* " in *" -K - "*) in=$(cat); printf '%s\n' "$in" >> "$TMPD/curl.stdin" ;; esac
 case " $* " in
-  *" -fsI "*) case "$last" in *"${HEAD_HAS:-@@none@@}"*) exit 0 ;; esac; exit 22 ;;
+  *" -I "*)
+    case "${HEAD_EXIT:-0}" in 0) ;; *) exit "$HEAD_EXIT" ;; esac
+    printf '%s\n' "$in" | sed -n 's/^url = "\(.*\)"$/\1/p' | while IFS= read -r u; do
+      case "$u" in *"${HEAD_HAS:-@@none@@}"*) echo "200 $u" ;; *) echo "404 $u" ;; esac
+    done
+    exit 0 ;;
   *" -T "*)
     prev= file=
     for a in "$@"; do [ "$prev" = -T ] && file=$a; prev=$a; done
     [ "${PUT_SLOW:-0}" = 1 ] && exec sleep 4
     echo "$last $(wc -c < "$file" | tr -d ' ')" >> "$TMPD/put.log"
-    case "${PUT_FAIL:-}" in '') exit 0 ;; all) exit 22 ;; *) case "$last" in *"$PUT_FAIL"*) exit 22 ;; esac; exit 0 ;; esac ;;
+    case "${PUT_FAIL:-}" in '') exit 0 ;; all) exit "${PUT_RC:-22}" ;; *) case "$last" in *"$PUT_FAIL"*) exit "${PUT_RC:-22}" ;; esac; exit 0 ;; esac ;;
 esac
 case " $* " in
   *" -w "*)
     case "${CHECK:-200}" in stall) echo 000; exit 28 ;; *) echo "${CHECK:-200}"; exit 0 ;; esac ;;
 esac
 case "$last" in
-  */v1/health) [ "${HEALTH:-0}" = 1 ] && { echo ok; exit 0; }; exit 7 ;;
+  */v1/health)
+    [ -e "$TMPD/health.down" ] && exit 28
+    if [ -s "$TMPD/health.fails" ]; then
+      n=$(cat "$TMPD/health.fails"); [ "$n" -gt 1 ] && echo $((n - 1)) > "$TMPD/health.fails" || rm -f "$TMPD/health.fails"; exit 28
+    fi
+    [ "${HEALTH_SLOW:-0}" = 1 ] && sleep 2
+    [ "${HEALTH:-0}" = 1 ] && { echo ok; exit 0; }; exit 7 ;;
   *'&audience=ffcompilecache') [ "${OIDC:-0}" = 1 ] && { echo '{"count":1,"value":"hdr.payload.sig"}'; exit 0; }; exit 22 ;;
   */v1/token)
     case "${TOKEN:-}" in
@@ -83,7 +122,8 @@ chmod +x "$tmp/bin/sccache" "$tmp/bin/curl" "$tmp/binc/curl"
 run() {   # env assignments... ; prints the script's exit status
   : > "$tmp/log"; rm -rf "$tmp/scc.log" "$tmp/curl.log" "$tmp/curl.stdin" "$tmp/put.log" "$tmp/taskkill.log"
   if [ -z "${keep:-}" ]; then   # keep=1: a later step of the same job: its GITHUB_ENV, temp folder and server stay
-    : > "$tmp/genv"; rm -rf "$tmp/scc.env" "$tmp/scc.up" "$tmp/rt"; mkdir -p "$tmp/rt"
+    killbrk
+    : > "$tmp/genv"; rm -rf "$tmp/scc.env" "$tmp/scc.up" "$tmp/rt" "$tmp/health.down" "$tmp/health.fails"; mkdir -p "$tmp/rt"
   fi
   (
     # Whatever the machine running the tests already has set must not reach the script.
@@ -91,14 +131,17 @@ run() {   # env assignments... ; prints the script's exit status
              ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN FF_COMPILE_CACHE_URL FF_COMPILE_CACHE_DIR \
              FF_COMPILE_CACHE_GB FF_SCCACHE FF_SCCACHE_PORT FF_RUST_CACHE_ON FF_RUST_CACHE_UPLOAD FF_RUST_CACHE_SERVER \
              FF_RUST_CACHE_COPY_TO UPLOAD_SECONDS RUST_CACHE_START_SECS RUST_CACHE_CALL_SECS RUST_CACHE_COPY_SECS \
-             RUST_CACHE_PROC HEALTH CHECK OIDC TOKEN HEAD_HAS PUT_FAIL PUT_SLOW SCC_START_FAIL SCC_STATS_FAIL SCC_DIES SCC_HANG; do unset "$v"; done
+             FF_RUST_CACHE_GB RUST_CACHE_BREAKER_SECS RUST_CACHE_PROC HEALTH HEALTH_SLOW CHECK OIDC TOKEN HEAD_HAS HEAD_EXIT PUT_FAIL \
+             PUT_RC PUT_SLOW SCC_START_FAIL SCC_STATS_FAIL SCC_DIES SCC_HANG SCC_WHO; do unset "$v"; done
     env PATH="$tmp/bin:/usr/bin:/bin" TMPD="$tmp" GITHUB_ENV="$tmp/genv" \
         GITHUB_REPOSITORY=Final-Factory/ffu GITHUB_WORKSPACE=/w/ffu RUNNER_TEMP="$tmp/rt" RUNNER_NAME=r1 \
-        RUNNER_OS=Linux GITHUB_EVENT_NAME=pull_request GITHUB_REF=refs/pull/7/merge \
+        RUNNER_OS=Linux GITHUB_EVENT_NAME=pull_request GITHUB_REF=refs/pull/7/merge RUST_CACHE_BREAKER_SECS=600 \
         VERB=start "$@" "$here/rust-cache.sh" > "$tmp/log" 2>&1
   )
   echo $?
 }
+# killbrk: the job's breaker (see rust-cache.sh), if one runs.
+killbrk() { local p=; [ -s "$tmp/rt/sccache-breaker.pid" ] && read -r p < "$tmp/rt/sccache-breaker.pid"; [ -z "$p" ] || kill "$p" 2>/dev/null; return 0; }
 senv() { sed -n "s/^$1=//p" "$tmp/scc.env" | tail -n 1; }   # what the sccache server was started with
 genv() { sed -n "s/^$1=//p" "$tmp/genv" | tail -n 1; }   # the last value written to GITHUB_ENV
 exists() { [ -e "$1" ] && echo yes || echo no; }
@@ -118,7 +161,7 @@ entry() { local d=${2:-$PRIV}; mkdir -p "$d/${1:0:1}/${1:1:1}"; printf 'zip-of-%
 
 S=http://192.168.51.250:8791
 PUSH=(GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main)
-OIDCENV=(OIDC=1 TOKEN=ok ACTIONS_ID_TOKEN_REQUEST_URL="https://pipelines.example/idtoken?api-version=2.0" ACTIONS_ID_TOKEN_REQUEST_TOKEN=reqtok.A-1)
+OIDCENV=(HEALTH=1 OIDC=1 TOKEN=ok ACTIONS_ID_TOKEN_REQUEST_URL="https://pipelines.example/idtoken?api-version=2.0" ACTIONS_ID_TOKEN_REQUEST_TOKEN=reqtok.A-1)
 
 echo "caller mistakes"
 check "an unknown verb fails" "$(run VERB=keep)" 2
@@ -170,24 +213,30 @@ check "read-only on a pull request" "$(genv SCCACHE_LOCAL_RW_MODE)" READ_ONLY
 check "no remote settings" "$(count WEBDAV "$tmp/genv")" 0
 check "the server is started and its wrapper set" "$(genv RUSTC_WRAPPER)" "$tmp/bin/sccache"
 check "the server was started with the settings" "$(grep -c '^SCCACHE_DIR=' "$tmp/scc.env")" 1
-check "limit defaults to 10G" "$(genv SCCACHE_CACHE_SIZE)" 10G
+check "the machine's folder is read with a limit it never reaches: sccache trims to its limit at first read even read-only" "$(genv SCCACHE_CACHE_SIZE) $(senv SCCACHE_CACHE_SIZE)" "1000000G 1000000G"
 
 HEALTHLINE="-fs --connect-timeout 1 --max-time 2 $S/v1/health"
-CHECKLINE="-s -o /dev/null -w %{http_code} --connect-timeout 1 --max-time 2 $S/cache/Final-Factory_ffu/.sccache_check"
+CHECKLINE="-s -o /dev/null -w %{http_code} --connect-timeout 1 --max-time 3 $S/cache/Final-Factory_ffu/.sccache_check"
 
 echo "server unreachable, a push to main (a machine off the cache's network)"
-run "${PUSH[@]}" SERVER=$S FF_COMPILE_CACHE_DIR="$tmp/c" FF_COMPILE_CACHE_GB=25 "${OIDCENV[@]}" >/dev/null
+run "${PUSH[@]}" SERVER=$S FF_COMPILE_CACHE_DIR="$tmp/c" FF_COMPILE_CACHE_GB=25 "${OIDCENV[@]}" HEALTH=0 >/dev/null
 check "a write job reads a folder of its own, not the machine's, read-write" "$(genv SCCACHE_DIR) $(genv SCCACHE_LOCAL_RW_MODE)" "$PRIV READ_WRITE"
 check "  it is the machine's folder that gets the entries afterwards" "$(genv FF_RUST_CACHE_COPY_TO)" "$tmp/c"
 check "  nothing to upload to" "$(count FF_RUST_CACHE_UPLOAD "$tmp/genv")" 0
-check "limit from FF_COMPILE_CACHE_GB" "$(genv SCCACHE_CACHE_SIZE)" 25G
+check "the job's own folder is capped by FF_COMPILE_CACHE_GB, and the copy at stop is told it" "$(genv SCCACHE_CACHE_SIZE) $(genv FF_RUST_CACHE_GB)" "25G 25"
 check "no token asked for: only the probe ran" "$(count . "$tmp/curl.log")" 1
 check "the machine's folder is not in the server's environment at all" "$(grep -c "$tmp/c" "$tmp/scc.env")" 0
 run "${PUSH[@]}" FF_COMPILE_CACHE_DIR="$tmp/c" FF_COMPILE_CACHE_GB=25 LOCAL_GB=3 >/dev/null
 check "local-gb input beats FF_COMPILE_CACHE_GB" "$(genv SCCACHE_CACHE_SIZE)" 3G
 check "no server at all: the same folder of its own, copied to the machine's at stop" "$(genv SCCACHE_DIR) $(genv FF_RUST_CACHE_COPY_TO)" "$PRIV $tmp/c"
 run FF_COMPILE_CACHE_DIR="$tmp/c" LOCAL_GB=lots >/dev/null
-check "a bad local-gb: 10G, warned" "$(genv SCCACHE_CACHE_SIZE) $(count '^::warning::' "$tmp/log")" "10G 1"
+check "a bad local-gb: warned; a reader's limit is the same huge one" "$(genv SCCACHE_CACHE_SIZE) $(count '^::warning::' "$tmp/log")" "1000000G 1"
+for bad in lots 0 00 -3 1.5 1000000; do
+  run "${PUSH[@]}" FF_COMPILE_CACHE_DIR="$tmp/c" LOCAL_GB="$bad" FF_COMPILE_CACHE_GB="$bad" >/dev/null
+  check "local-gb '$bad' (a write job): 10G, warned" "$(genv SCCACHE_CACHE_SIZE) $(genv FF_RUST_CACHE_GB) $(count '^::warning::' "$tmp/log")" "10G 10 1"
+done
+run "${PUSH[@]}" FF_COMPILE_CACHE_DIR="$tmp/c" LOCAL_GB=007 >/dev/null
+check "local-gb 007: 7G, not warned" "$(genv SCCACHE_CACHE_SIZE) $(genv FF_RUST_CACHE_GB) $(count '^::warning::' "$tmp/log")" "7G 7 0"
 run "${PUSH[@]}" SERVER=$S >/dev/null
 check "a write job with no machine folder and no server: nothing to cache, nothing exported" "$(wc -l < "$tmp/genv" | tr -d ' ')" 0
 
@@ -205,12 +254,12 @@ check "  and for the server" "$(senv SCCACHE_WEBDAV_RW_MODE)" READ_ONLY
 check "endpoint is the server's /cache, no trailing slash (the input's is dropped too)" "$(genv SCCACHE_WEBDAV_ENDPOINT)" "$S/cache"
 check "keys prefixed by owner_repo" "$(genv SCCACHE_WEBDAV_KEY_PREFIX)" Final-Factory_ffu
 check "no directory creation" "$(genv SCCACHE_WEBDAV_DISABLE_CREATE_DIR)" true
-check "the read timeout is exported to the later steps and the server" "$(genv SCCACHE_CACHE_READ_TIMEOUT_SECS) $(senv SCCACHE_CACHE_READ_TIMEOUT_SECS)" "5 5"
+check "the read timeout is exported to the later steps and the server" "$(genv SCCACHE_CACHE_READ_TIMEOUT_SECS) $(senv SCCACHE_CACHE_READ_TIMEOUT_SECS)" "3 3"
 check "sccache's own re-check of the WebDAV level (after every miss, no timeout) is off, for the server and the later steps" "$(genv SCCACHE_SKIP_CACHE_CHECK) $(senv SCCACHE_SKIP_CACHE_CHECK)" "true true"
 check "the server idles out after 30 minutes, so one left by a killed job goes away by itself" "$(genv SCCACHE_IDLE_TIMEOUT) $(senv SCCACHE_IDLE_TIMEOUT)" "1800 1800"
 check "no token, no config file anywhere: not in GITHUB_ENV, not in the server's environment" \
   "$(count 'wtok\|TOKEN\|SCCACHE_CONF' "$tmp/genv") $(count 'wtok\|TOKEN\|SCCACHE_CONF' "$tmp/scc.env")" "0 0"
-check "start asks the server for no write: the health probe, then the storage check, 1 s to connect and 2 s in all each" "$(cat "$tmp/curl.log")" "$HEALTHLINE
+check "start asks the server for no write: the health probe (1 s to connect, 2 s in all), then the storage check (1 s, and what is left of 3 s in all)" "$(cat "$tmp/curl.log")" "$HEALTHLINE
 $CHECKLINE"
 check "the job is told to upload at stop, to this server, and to copy to the machine's folder" "$(genv FF_RUST_CACHE_UPLOAD) $(genv FF_RUST_CACHE_SERVER) $(genv FF_RUST_CACHE_COPY_TO)" "1 $S $tmp/c"
 check "no marker any more" "$(count MARKER "$tmp/genv") $(exists "$tmp/rt/sccache-start-marker")" "0 no"
@@ -228,6 +277,8 @@ for c in 503 403 000 stall; do
   check "$c: carried on without it, said so, local only" "$(count WEBDAV "$tmp/genv") $(count 'does not answer a read' "$tmp/log") $(count MULTILEVEL "$tmp/genv") $(genv SCCACHE_DIR)" "0 1 0 $tmp/c"
 done
 check "no local folder either: nothing at all" "$(run SERVER=$S HEALTH=1 CHECK=stall >/dev/null; wc -l < "$tmp/genv" | tr -d ' ') $(exists "$tmp/scc.log")" "0 no"
+run SERVER=$S HEALTH=1 HEALTH_SLOW=1 >/dev/null
+check "the two probes share 3 s: after a health probe that took 2 s, the storage check has 1 s" "$(tail -n 1 "$tmp/curl.log")" "-s -o /dev/null -w %{http_code} --connect-timeout 1 --max-time 1 $S/cache/Final-Factory_ffu/.sccache_check"
 run SERVER=$S HEALTH=0 CHECK=503 >/dev/null
 check "a server that is down: only the health probe runs" "$(count . "$tmp/curl.log")" 1
 
@@ -282,10 +333,12 @@ check "no secret on a command line" "$(grep -c 'wtok-SECRET_123\|hdr.payload.sig
 check "the request token, the OIDC token and the write token went by curl's config on stdin" \
   "$(grep -c '^header = "Authorization: Bearer reqtok.A-1"$' "$tmp/curl.stdin") $(grep -c '^data-binary = "hdr.payload.sig"$' "$tmp/curl.stdin") $(grep -c '^header = "Authorization: Bearer wtok-SECRET_123"$' "$tmp/curl.stdin")" "1 1 3"
 check "the summary" "$(grep '^rust-cache: upload to the shared cache' "$tmp/log" | sed 's/, [0-9]* s$/, N s/')" "rust-cache: upload to the shared cache: uploaded 3, skipped 0 (0 already there, 0 over 256 MiB), failed 0, N s"
-check "the server was asked about each entry first (HEAD, no token): sccache copies what it reads from the server into its folder" "$(grep -c -- '^-fsI --connect-timeout 2 --max-time 10 ' "$tmp/curl.log")" 3
-check "the folder of its own was copied into the machine's: three entries, one of them was there" "$(grep '^rust-cache: copy to' "$tmp/log" | sed 's/, [0-9]* s$/, N s/')" "rust-cache: copy to the machine's cache folder $tmp/c: copied 2, already there 1, failed 0, N s"
+check "the server was asked about the entries first, in one curl (HEAD, no token, the URLs in its config): sccache copies what it reads from the server into its folder" \
+  "$(grep -c -- '^-s -I --fail-early --connect-timeout 2 --max-time 10 -w %{http_code} %{url_effective}\\n -K -$' "$tmp/curl.log") $(grep -c -- ' -I ' "$tmp/curl.log") $(grep -c '^url = "' "$tmp/curl.stdin")" "1 1 3"
+check "the health probe comes before anything else (1 s to connect, 2 s in all)" "$(head -n 1 "$tmp/curl.log")" "-fs --connect-timeout 1 --max-time 2 $S/v1/health"
+check "the folder of its own was copied into the machine's: three entries, one of them was there" "$(grep '^rust-cache: copy to' "$tmp/log" | sed 's/, [0-9]* s$/, N s/')" "rust-cache: copy to the machine's cache folder $tmp/c: copied 2, already there 1, failed 0, evicted 0, N s"
 check "  the new ones are there, the one that was there is as it was, the planted one stays" "$(cat "$tmp/c/${K1:0:1}/${K1:1:1}/$K1") $(cat "$tmp/c/${K2:0:1}/${K2:1:1}/$K2") $(exists "$tmp/c/${KJUNK:0:1}/${KJUNK:1:1}/$KJUNK")" "zip-of-$K1 OLD yes"
-check "  no temporary file left, nothing but entries added" "$(find "$tmp/c" -name '*.tmp*' | wc -l | tr -d ' ') $(find "$tmp/c" -type f | wc -l | tr -d ' ')" "0 5"
+check "  no temporary file left, nothing but entries added" "$(find "$tmp/c" -name '.sccachetmp*' | wc -l | tr -d ' ') $(find "$tmp/c" -type f | wc -l | tr -d ' ')" "0 5"
 check "  CACHEDIR.TAG and the stray files were not copied" "$(exists "$tmp/c/CACHEDIR.TAG") $(exists "$tmp/c/a/b/short")" "no no"
 
 echo "push to main: stop, the server already has some"
@@ -308,29 +361,57 @@ check "one failing file does not stop the rest" "$(grep '^rust-cache: upload' "$
 check "  no give-up" "$(count 'gave up' "$tmp/log")" 0
 check "the token refused: nothing uploaded, said so, exit 0" "$(stoprun "${OIDCENV[@]}" TOKEN=no) $(exists "$tmp/put.log") $(count 'did not grant a write token' "$tmp/log")" "0 no 1"
 check "the OIDC request failing: the same" "$(stoprun "${OIDCENV[@]}" OIDC=0) $(exists "$tmp/put.log")" "0 no"
-check "a step without the id-token permission: nothing uploaded, names it" "$(stoprun OIDC=1 TOKEN=ok) $(exists "$tmp/put.log") $(count 'id-token: write' "$tmp/log")" "0 no 1"
+check "a step without the id-token permission: nothing uploaded, names it" "$(stoprun HEALTH=1 OIDC=1 TOKEN=ok) $(exists "$tmp/put.log") $(count 'id-token: write' "$tmp/log")" "0 no 1"
 check "a token with a line break in it is refused" "$(stoprun "${OIDCENV[@]}" TOKEN=evil >/dev/null; exists "$tmp/put.log")" no
+check "the server not answering its health probe: nothing uploaded, said so, no token asked for (only that probe ran), exit 0, the copy still runs" \
+  "$(stoprun "${OIDCENV[@]}" HEALTH=0) $(count . "$tmp/curl.log") $(count 'nothing uploaded.*does not answer' "$tmp/log") $(exists "$tmp/put.log") $(count '^rust-cache: copy to' "$tmp/log")" "0 1 1 no 1"
+for rc in 7 28; do
+  stoprun "${OIDCENV[@]}" HEAD_EXIT=$rc >/dev/null
+  check "the HEADs ending with curl status $rc (cannot connect, timed out): no PUT tried, said so, one HEAD call" "$(exists "$tmp/put.log") $(count 'stopped answering' "$tmp/log") $(grep -c -- ' -I ' "$tmp/curl.log")" "no 1 1"
+  stoprun "${OIDCENV[@]}" PUT_FAIL=all PUT_RC=$rc >/dev/null
+  check "a PUT ending with $rc ends the upload there: one try, not three; said so" "$(count . "$tmp/put.log") $(count 'stopped answering' "$tmp/log") $(count 'gave up' "$tmp/log")" "1 1 0"
+done
 check "a time limit on the whole upload (upload-seconds): exits 0, says so, the stats still printed" \
   "$(stoprun "${OIDCENV[@]}" UPLOAD_SECONDS=1 PUT_SLOW=1) $(count 'time limit of 1 s' "$tmp/log") $(grep -c 'Cache hits' "$tmp/log")" "0 1 1"
-check "a bad upload-seconds: 300, warned" "$(stoprun "${OIDCENV[@]}" UPLOAD_SECONDS=soon >/dev/null; count '^::warning::.*upload-seconds' "$tmp/log")" 1
+check "a bad upload-seconds: 120, warned" "$(stoprun "${OIDCENV[@]}" UPLOAD_SECONDS=soon >/dev/null; count '^::warning::.*upload-seconds' "$tmp/log")" 1
 check "the job's own folder gone: nothing uploaded, nothing copied, exit 0" "$(rm -rf "$PRIV"; stoprun "${OIDCENV[@]}") $(count 'nothing uploaded' "$tmp/log") $(count 'nothing copied' "$tmp/log")" "0 1 1"
 
 echo "push to main: stop, the copy to the machine's folder"
 rm -rf "$tmp/c"; mkdir -p "$tmp/c"
 run "${PUSH[@]}" FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null
 entry "$K1"; entry "$K2"; entry "$K3"
-check "a write job with no server: stop copies and never calls curl; exit 0" "$(stoprun) $(exists "$tmp/curl.log") $(grep '^rust-cache: copy to' "$tmp/log" | sed 's/, [0-9]* s$/, N s/')" "0 no rust-cache: copy to the machine's cache folder $tmp/c: copied 3, already there 0, failed 0, N s"
+check "a write job with no server: stop copies and never calls curl; exit 0" "$(stoprun) $(exists "$tmp/curl.log") $(grep '^rust-cache: copy to' "$tmp/log" | sed 's/, [0-9]* s$/, N s/')" "0 no rust-cache: copy to the machine's cache folder $tmp/c: copied 3, already there 0, failed 0, evicted 0, N s"
 check "  all three are in the machine's folder, byte for byte" "$(cat "$tmp/c/${K3:0:1}/${K3:1:1}/$K3")" "zip-of-$K3"
-check "  a second stop adds nothing" "$(stoprun >/dev/null; grep '^rust-cache: copy to' "$tmp/log" | sed 's/, [0-9]* s$/, N s/')" "rust-cache: copy to the machine's cache folder $tmp/c: copied 0, already there 3, failed 0, N s"
+check "  a second stop adds nothing" "$(stoprun >/dev/null; grep '^rust-cache: copy to' "$tmp/log" | sed 's/, [0-9]* s$/, N s/')" "rust-cache: copy to the machine's cache folder $tmp/c: copied 0, already there 3, failed 0, evicted 0, N s"
 rm -rf "$tmp/c"; mkdir -p "$tmp/c"; : > "$tmp/c/${K1:0:1}"     # a file where a folder is needed
 stoprun >/dev/null
-check "an entry that cannot be copied is counted, never fails the job" "$(grep '^rust-cache: copy to' "$tmp/log" | sed 's/, [0-9]* s$/, N s/') $(find "$tmp/c" -name '*.tmp*' | wc -l | tr -d ' ')" "rust-cache: copy to the machine's cache folder $tmp/c: copied 2, already there 0, failed 1, N s 0"
+check "an entry that cannot be copied is counted, never fails the job" "$(grep '^rust-cache: copy to' "$tmp/log" | sed 's/, [0-9]* s$/, N s/') $(find "$tmp/c" -name '.sccachetmp*' | wc -l | tr -d ' ')" "rust-cache: copy to the machine's cache folder $tmp/c: copied 2, already there 0, failed 1, evicted 0, N s 0"
 rm -rf "$tmp/c"; mkdir -p "$tmp/c"
 check "a copy that takes too long is stopped at its limit: exits 0, says so" "$(stoprun RUST_CACHE_COPY_SECS=1 PATH="$tmp/bincp:$tmp/bin:/usr/bin:/bin") $(count 'time limit of 1 s' "$tmp/log")" "0 1"
+check "  the half-written copy is under a name sccache reads as no entry (.sccachetmp-<key>-<pid>), and no entry is there" \
+  "$(find "$tmp/c" -type f | sed "s|^$tmp/c/././||" | sed 's/-[0-9]*$//; s/^\(\.sccachetmp-\)[0-9a-f]\{64\}$/\1KEY/' | sort | uniq -c | tr -s ' ' | tr '\n' ';')" " 1 .sccachetmp-KEY;"
+sleep 4   # the fake cp that was killed ends
+mkdir -p "$tmp/c/${K1:0:1}/${K1:1:1}"; touch -t 202001010000 "$tmp/c/${K1:0:1}/${K1:1:1}/.sccachetmp-old-1"; touch "$tmp/c/${K1:0:1}/${K1:1:1}/.sccachetmp-new-2"
+stoprun >/dev/null
+check "a later copy removes temp files over an hour old (a killed copy's), not a fresh one (a running copy's)" "$(exists "$tmp/c/${K1:0:1}/${K1:1:1}/.sccachetmp-old-1") $(exists "$tmp/c/${K1:0:1}/${K1:1:1}/.sccachetmp-new-2")" "no yes"
+
+echo "push to main: stop holds the machine's folder to local-gb, oldest files first"
+rm -rf "$tmp/c"; mkdir -p "$tmp/c"
+run "${PUSH[@]}" FF_COMPILE_CACHE_DIR="$tmp/c" LOCAL_GB=1 >/dev/null
+KA=$(key a1a 1); KB=$(key b2b 2); KC=$(key c3c 3)
+for k in "$KA" "$KB" "$KC"; do entry "$k" "$tmp/c"; dd if=/dev/null of="$tmp/c/${k:0:1}/${k:1:1}/$k" bs=1 count=0 seek=419430400 2>/dev/null; done
+touch -t 202001010000 "$tmp/c/${KA:0:1}/${KA:1:1}/$KA"; touch -t 202101010000 "$tmp/c/${KB:0:1}/${KB:1:1}/$KB"; touch -t 202201010000 "$tmp/c/${KC:0:1}/${KC:1:1}/$KC"
+: > "$tmp/c/CACHEDIR.TAG"; entry "$K1"
+check "exits 0" "$(stoprun)" 0
+check "400 MiB three times is over 1 GiB: the oldest goes, the others stay, and so does the entry just copied" "$(exists "$tmp/c/${KA:0:1}/${KA:1:1}/$KA") $(exists "$tmp/c/${KB:0:1}/${KB:1:1}/$KB") $(exists "$tmp/c/${KC:0:1}/${KC:1:1}/$KC") $(exists "$tmp/c/${K1:0:1}/${K1:1:1}/$K1")" "no yes yes yes"
+check "  it says how many: one of the three, and the one copied" "$(grep '^rust-cache: copy to' "$tmp/log" | sed 's/, [0-9]* s$/, N s/')" "rust-cache: copy to the machine's cache folder $tmp/c: copied 1, already there 0, failed 0, evicted 1, N s"
+check "  files that are not entries are left" "$(exists "$tmp/c/CACHEDIR.TAG")" yes
+check "  under the limit: nothing more goes" "$(stoprun >/dev/null; grep -c 'evicted 0' "$tmp/log")" 1
 
 echo "a job that did not write never uploads, copies or reads a folder a pull request cannot write"
 run SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" "${OIDCENV[@]}" >/dev/null
 check "a pull request reads the machine's folder, read-only" "$(genv SCCACHE_DIR) $(genv SCCACHE_LOCAL_RW_MODE) $(count COPY_TO "$tmp/genv") $(count FF_RUST_CACHE_UPLOAD "$tmp/genv")" "$tmp/c READ_ONLY 0 0"
+check "  with a limit it never reaches (sccache trims to its limit at first read, read-only too)" "$(genv SCCACHE_CACHE_SIZE) $(senv SCCACHE_CACHE_SIZE)" "1000000G 1000000G"
 entry "$(key ad9 8)" "$tmp/c"
 check "a pull request's stop: exits 0" "$(stoprun "${OIDCENV[@]}")" 0
 check "  no OIDC, no HEAD, no PUT: curl never ran; nothing copied" "$(exists "$tmp/curl.log") $(count 'copy to' "$tmp/log")" "no 0"
@@ -431,7 +512,14 @@ echo "an sccache server that will not start"
 check "exits 0" "$(run FF_COMPILE_CACHE_DIR="$tmp/c" SCC_START_FAIL=1)" 0
 check "RUSTC_WRAPPER is cleared for the later steps" "$(tail -n 1 "$tmp/genv")" "RUSTC_WRAPPER="
 check "says so" "$(count 'did not start' "$tmp/log")" 1
-check "a failed start is followed by a stop (the port was free just before: a server there is this start's own)" "$(tr '\n' ' ' < "$tmp/scc.log" | sed 's/ $//')" "--start-server --stop-server"
+JSONQ="--show-stats --stats-format=json"
+check "a failed start asks the server on the port who it is, and stops it when it is this job's (its folder, or its base directories)" "$(tr '\n' ' ' < "$tmp/scc.log" | sed 's/ $//')" "--start-server $JSONQ --stop-server"
+run SERVER=$S HEALTH=1 SCC_START_FAIL=1 >/dev/null
+check "  a job with no local folder: by its base directories" "$(tr '\n' ' ' < "$tmp/scc.log" | sed 's/ $//')" "--start-server $JSONQ --stop-server"
+run FF_COMPILE_CACHE_DIR="$tmp/c" SCC_START_FAIL=1 SCC_WHO=foreign >/dev/null
+check "  another job's server (another folder, other base directories): left alone, said so; the start still fails the same way" "$(tr '\n' ' ' < "$tmp/scc.log" | sed 's/ $//') $(count 'not shown to be this job' "$tmp/log") $(tail -n 1 "$tmp/genv")" "--start-server $JSONQ 1 RUSTC_WRAPPER="
+run FF_COMPILE_CACHE_DIR="$tmp/c" SCC_START_FAIL=1 SCC_WHO=none >/dev/null
+check "  a server that does not answer: left alone" "$(tr '\n' ' ' < "$tmp/scc.log" | sed 's/ $//') $(count 'not shown to be this job' "$tmp/log")" "--start-server $JSONQ 1"
 check "no FF_RUST_CACHE_ON" "$(count FF_RUST_CACHE_ON "$tmp/genv")" 0
 run "${PUSH[@]}" SERVER=$S HEALTH=1 "${OIDCENV[@]}" FF_COMPILE_CACHE_DIR="$tmp/c" SCC_START_FAIL=1 >/dev/null
 check "a write job: the wrapper is cleared, nothing is recorded for the stop to upload or copy" "$(tail -n 1 "$tmp/genv") $(count 'FF_RUST_CACHE_\(UPLOAD\|SERVER\|COPY_TO\|ON\)' "$tmp/genv") $(grep -c 'wtok' "$tmp/genv")" "RUSTC_WRAPPER= 0 0"
@@ -442,7 +530,7 @@ echo "an sccache that hangs"
 check "a start that hangs: exits 0 after its time limit" "$(run FF_COMPILE_CACHE_DIR="$tmp/c" RUST_CACHE_START_SECS=1 RUST_CACHE_CALL_SECS=1 SCC_HANG=--start-server)" 0
 check "  counts as a failure: the wrapper is cleared" "$(tail -n 1 "$tmp/genv")" "RUSTC_WRAPPER="
 check "  says so" "$(count 'did not start' "$tmp/log")" 1
-check "  and stop is asked for after it" "$(tr '\n' ' ' < "$tmp/scc.log" | sed 's/ $//')" "--start-server --stop-server"
+check "  and it is stopped after it, as the server there is this job's" "$(tr '\n' ' ' < "$tmp/scc.log" | sed 's/ $//')" "--start-server $JSONQ --stop-server"
 check "  never FF_RUST_CACHE_ON" "$(count FF_RUST_CACHE_ON "$tmp/genv")" 0
 check "a stop-server that hangs after a failed start does not stop the start's verdict" "$(run FF_COMPILE_CACHE_DIR="$tmp/c" RUST_CACHE_START_SECS=1 RUST_CACHE_CALL_SECS=1 SCC_HANG=--stop-server)" 0
 check "a command that ends well inside its limit is not held up" "$(run FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null; genv FF_RUST_CACHE_ON)" 1
@@ -456,6 +544,61 @@ check "no winpid file: no taskkill, nothing fails" "$(exists "$tmp/taskkill.log"
 run PATH="$tmp/bin:/usr/bin:/bin" RUST_CACHE_PROC="$tmp/proc" FF_COMPILE_CACHE_DIR="$tmp/c" RUST_CACHE_START_SECS=1 RUST_CACHE_CALL_SECS=1 SCC_HANG=--start-server >/dev/null
 check "not on a Windows host: taskkill is never called" "$(exists "$tmp/taskkill.log")" no
 rm -rf "$tmp/proc"
+
+echo "the breaker: a shared cache server that stops answering during the job"
+brkpid() { cat "$tmp/rt/sccache-breaker.pid" 2>/dev/null; }
+# until FILE exists (up to 10 s), or until it is gone
+until_there() { local _; for _ in $(seq 1 40); do [ -e "$1" ] && return 0; sleep 0.25; done; return 1; }
+until_gone() { local _; for _ in $(seq 1 40); do [ -e "$1" ] || return 0; sleep 0.25; done; return 1; }
+dead() { local _; for _ in $(seq 1 20); do kill -0 "$1" 2>/dev/null || { echo yes; return; }; sleep 0.2; done; echo no; }
+BRKGONE="WEBDAV\|MULTILEVEL\|READ_TIMEOUT\|SKIP_CACHE_CHECK"
+run SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null
+bp=$(brkpid)
+check "a shared cache in use: a watchdog runs under the job, its pid in the runner's temp folder" "$(kill -0 "$bp" 2>/dev/null && echo yes)" yes
+check "  it is not in the way of the step: the start's output has nothing of it" "$(count -i 'breaker\|watchdog' "$tmp/log")" 0
+stoprun >/dev/null
+check "  stop ends it, and removes the pid file" "$(dead "$bp") $(exists "$tmp/rt/sccache-breaker.pid")" "yes no"
+check "  a job that was never tripped: no word of it at stop" "$(count 'breaker' "$tmp/log")" 0
+run FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null
+check "no shared cache: no watchdog" "$(exists "$tmp/rt/sccache-breaker.pid")" no
+run SERVER=$S FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null
+check "a server that was not reachable at start: no watchdog" "$(exists "$tmp/rt/sccache-breaker.pid")" no
+run SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" SCC_START_FAIL=1 >/dev/null
+check "a server that did not start: no watchdog" "$(exists "$tmp/rt/sccache-breaker.pid")" no
+
+run SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" RUST_CACHE_BREAKER_SECS=1 >/dev/null
+bp=$(brkpid)
+echo 1 > "$tmp/health.fails"; sleep 2.5; echo 1 > "$tmp/health.fails"; sleep 2.5
+check "one failed probe, then an answer, then one failed probe: not two in a row, no trip" "$(exists "$tmp/rt/sccache-breaker.tripped") $(kill -0 "$bp" 2>/dev/null && echo alive) $(tr '\n' ' ' < "$tmp/scc.log" | sed 's/ $//')" "no alive --start-server"
+cp "$tmp/scc.env" "$tmp/scc.env.first"
+touch "$tmp/health.down"
+until_there "$tmp/rt/sccache-breaker.tripped"; until_gone "$tmp/rt/sccache-breaker.pid"
+check "two failed probes in a row: the marker is written" "$(exists "$tmp/rt/sccache-breaker.tripped")" yes
+check "  the server is asked who it is, stopped, started again, asked again that it came up local" "$(tr '\n' ' ' < "$tmp/scc.log" | sed 's/ $//')" "--start-server $JSONQ --stop-server --start-server $JSONQ"
+check "  the new server has no WebDAV, multi-level, read-timeout or skip-check setting" "$(grep -c "$BRKGONE" "$tmp/scc.env")" 0
+check "  and the rest is the first's: the same port, folder, limit, mode, base directories, idle timeout" "$(grep -v "$BRKGONE" "$tmp/scc.env.first" | cmp -s - "$tmp/scc.env" && echo same)" same
+check "  the watchdog has ended" "$(dead "$bp") $(exists "$tmp/rt/sccache-breaker.pid")" "yes no"
+check "  stop reports it, says nothing is uploaded, stops the server, prints the stats, exits 0" "$(stoprun "${OIDCENV[@]}") $(count 'the breaker tripped' "$tmp/log") $(count '^--stop-server' "$tmp/scc.log") $(grep -c -E 'Cache hits|Cache misses|errors' "$tmp/log") $(exists "$tmp/curl.log")" "0 1 1 3 no"
+
+run "${PUSH[@]}" SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" "${OIDCENV[@]}" RUST_CACHE_BREAKER_SECS=1 >/dev/null
+entry "$K1"; touch "$tmp/health.down"
+until_there "$tmp/rt/sccache-breaker.tripped"; until_gone "$tmp/rt/sccache-breaker.pid"
+check "a write job: the restarted server keeps the job's own folder, read-write" "$(senv SCCACHE_DIR) $(senv SCCACHE_LOCAL_RW_MODE) $(grep -c "$BRKGONE" "$tmp/scc.env")" "$PRIV READ_WRITE 0"
+check "  its stop: reports it, no upload (no health probe, no token, no PUT), the copy to the machine's folder still runs" \
+  "$(rm -f "$tmp/put.log"; stoprun "${OIDCENV[@]}") $(count 'the breaker tripped' "$tmp/log") $(exists "$tmp/curl.log") $(exists "$tmp/put.log") $(count 'upload to the shared' "$tmp/log") $(count '^rust-cache: copy to' "$tmp/log")" "0 1 no no 0 1"
+
+run SERVER=$S HEALTH=1 RUST_CACHE_BREAKER_SECS=1 >/dev/null
+touch "$tmp/health.down"
+until_there "$tmp/rt/sccache-breaker.tripped"; until_gone "$tmp/rt/sccache-breaker.pid"
+check "a job with no local folder (a pull request, no machine folder): the restarted server gets a small one of its own, not sccache's default" \
+  "$(senv SCCACHE_DIR) $(senv SCCACHE_CACHE_SIZE) $(senv SCCACHE_LOCAL_RW_MODE) $(grep -c "$BRKGONE" "$tmp/scc.env")" "$tmp/rt/sccache-fallback-cache 2G READ_WRITE 0"
+
+run SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" RUST_CACHE_BREAKER_SECS=1 SCC_WHO=foreign >/dev/null
+touch "$tmp/health.down"
+until_there "$tmp/rt/sccache-breaker.tripped"; until_gone "$tmp/rt/sccache-breaker.pid"
+check "a server on the port that is not this job's: the breaker leaves it alone (asked, not stopped or restarted)" "$(tr '\n' ' ' < "$tmp/scc.log" | sed 's/ $//')" "--start-server $JSONQ"
+stoprun >/dev/null
+check "  stop still reports the shared cache as gone" "$(count 'the breaker tripped' "$tmp/log")" 1
 
 echo "stop"
 check "exits 0" "$(run VERB=stop FF_RUST_CACHE_ON=1)" 0
