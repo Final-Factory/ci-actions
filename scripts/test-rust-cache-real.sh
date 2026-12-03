@@ -84,7 +84,8 @@ check "the upload put three entries, and the copy into the machine's folder thre
   "rust-cache: upload to the shared cache: uploaded 3, skipped 0 (0 already there, 0 over 256 MiB), failed 0 | copied 3, already there 0, failed 0, evicted 0"
 check "the store has three entries" "$(files "$T/store")" 3
 check "every PUT was made with a bearer token (by the upload, never by sccache)" "$(req "$m1" | grep -c '^PUT ') $(req "$m1" | grep '^PUT ' | grep -vc 'auth=1 ua=curl')" "3 0"
-check "no request of sccache's after a miss for its own check (.sccache_check): only the start probe's, from curl" "$(req "$m1" | grep -c '\.sccache_check') $(req "$m1" | grep '\.sccache_check' | grep -vc 'ua=curl')" "1 0"
+# curl reads it at start and in the breaker's checks; sccache itself never may.
+check "no request of sccache's after a miss for its own check (.sccache_check): only curl's (start probe, breaker)" "$([ "$(req "$m1" | grep '\.sccache_check' | grep -c 'ua=curl')" -ge 1 ] && echo y) $(req "$m1" | grep '\.sccache_check' | grep -vc 'ua=curl')" "y 0"
 check "sccache read the shared cache for each miss (GETs of entries), and never wrote" "$(req "$m1" | grep '^GET /cache/.*/[0-9a-f]\{64\}' | grep -vc 'ua=curl') $(req "$m1" | grep '^PUT ' | grep -vc 'ua=curl')" "3 0"
 check "the machine's folder holds the three entries" "$(files "$T/mach")" 3
 
