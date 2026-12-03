@@ -4,11 +4,13 @@ description: >
   network, the shared compile cache server. The route is picked by the cache address: a localhost one
   (FFBox runners are given one) is the host's folder cache, whose workspace entry already holds the warm
   target directory, so this does nothing there; a network address is the shared server; none is the local
-  disk alone. Everyone reads; only a push to main writes. A machine with neither a cache
-  folder nor a reachable server builds as it always did. Never fails a job for a cache.
+  disk alone. Everyone reads; only a push to main writes: sccache itself only ever reads the shared server,
+  and `stop` uploads the entries the job added to its local cache (the job needs `permissions: id-token:
+  write` on that push). A machine with neither a cache folder nor a reachable server builds as it always did.
+  Never fails a job for a cache.
 inputs:
   verb:
-    description: "start (before the first cargo step) or stop (at the end, `if: always()`): print the cache's hits and misses and stop sccache."
+    description: "start (before the first cargo step) or stop (at the end, always with `if: always()`): print the cache's hits and misses, stop sccache and, on a push to main, upload the job's new cache entries to the shared server."
     required: true
   server:
     description: "The cache address, http://host:port. Empty: the runner's FF_COMPILE_CACHE_URL, set per machine by FF Factory's installer; neither: no shared cache. A localhost address (or none on an FFBox runner) means the host's folder cache: nothing to do here."
@@ -22,6 +24,9 @@ inputs:
   basedirs:
     description: "start: folders to add to the ones sccache treats as the root of a path (the workspace, CARGO_HOME and the runner's temp folder are always there), one per line."
     default: ''
+  upload-seconds:
+    description: "stop, on a push to main: the most the upload of new cache entries may take, in seconds. Default 300."
+    default: '300'
 runs:
   using: composite
   steps:
@@ -34,4 +39,5 @@ runs:
         LOCAL_DIR: ${{ inputs.local-dir }}
         LOCAL_GB: ${{ inputs.local-gb }}
         BASEDIRS: ${{ inputs.basedirs }}
+        UPLOAD_SECONDS: ${{ inputs.upload-seconds }}
       run: '"$GITHUB_ACTION_PATH/../scripts/rust-cache.sh"'

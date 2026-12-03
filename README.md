@@ -25,7 +25,7 @@ jobs:
 | `playwright` (`browsers`, `working-directory`, `with-deps`) | checks the baked browsers are for this `@playwright/test`; a mismatch fails, naming the line to bump | `npx playwright install [--with-deps] <browsers>` |
 | `upload` (`name`, `path`, `retention-days`) | `ffbox-handoff`: hands the zip and the job's own credential to the host, which uploads it | `actions/upload-artifact` |
 | `workspace` (`verb`, `scope`, `branch`, `fallback`, `target`, `exclude`, `server`) | `restore` (before `checkout`, which keeps `clean: false`): unpacks the newest cache entry the host mounted for this pool, trying the job's branch, its pull request's base, then `fallback`; `save` (at the end): offers the workspace as `<branch>@<scope>.tar`, which the host keeps only from the repository's own `rebuild-caches.yml` on its default branch. The work and the branch key are the image's `/opt/ffghr/ffghr-workspace.sh`, one script for every repository (`scripts/ffbox-workspace.sh`). Only on the host's folder route (see "Which cache a job uses"); a network cache address makes it do nothing | nothing (a cold job) |
-| `rust-cache` (`verb`, `server`, `local-dir`, `local-gb`, `basedirs`) | nothing: FFBox jobs use the host's folder cache, whose workspace entry already holds the warm target directory | `start`: sccache in front of rustc, with a local disk cache and the shared compile cache server when the machine can reach it; `stop`: prints its hits and misses. See below |
+| `rust-cache` (`verb`, `server`, `local-dir`, `local-gb`, `basedirs`, `upload-seconds`) | nothing: FFBox jobs use the host's folder cache, whose workspace entry already holds the warm target directory | `start`: sccache in front of rustc, with a local disk cache and the shared compile cache server when the machine can reach it; `stop`: prints its hits and misses and, on a push to `main`, uploads the new entries. See below |
 
 **A pull request merged before its jobs start.** GitHub deletes the test merge (`refs/pull/N/merge`) once a pull request
 is merged or closed, so on FFBox a job still queued cannot fetch it. `checkout` then tests the pull request's head commit
@@ -43,7 +43,7 @@ host workspace cache is off (see "Which cache a job uses").
 ```yaml
 permissions:
   contents: read
-  id-token: write      # only so a push to main can prove itself to the cache server
+  id-token: write      # a push to main proves itself to the cache server at `stop`; pull requests do not need it
 jobs:
   build:
     runs-on: ${{ vars.FF_LINUX_RUNNER || 'ffgithubrunners' }}
@@ -52,15 +52,20 @@ jobs:
       - uses: Final-Factory/ci-actions/rust-cache@v1
         with: { verb: start }
       - run: cargo build --locked
+        env:
+          CARGO_INCREMENTAL: 0   # incremental compiles of workspace crates are not cached by sccache
       - uses: Final-Factory/ci-actions/rust-cache@v1
         if: always()
         with: { verb: stop }
 ```
 
 `start` (before the first `cargo` step) puts [sccache](https://github.com/mozilla/sccache) in front of `rustc`: a local
-disk cache and, when the machine can reach one, the shared compile cache server (ffbox `ffcompilecache`). `stop` (at the
-end, `if: always()`) prints the hits, misses and errors and stops sccache. Neither ever fails a job for a cache; only an
-unknown `verb` does.
+disk cache and, when the machine can reach one, the shared compile cache server (ffbox `ffcompilecache`), which sccache
+only ever reads. `stop` (at the end) prints the hits, misses and errors, stops sccache and, on a push to `main`, uploads
+the entries the job added. It must run with `if: always()`, and on a writing job the workflow needs
+`permissions: id-token: write`, or nothing is uploaded. Neither verb ever fails a job for a cache; only an unknown `verb`
+does. Set `CARGO_INCREMENTAL=0` for the build: sccache does not cache incremental compiles, so without it the workspace's
+own crates are never cached.
 
 | Input | |
 |---|---|
@@ -68,6 +73,7 @@ unknown `verb` does.
 | `server` | The shared cache, `http://host:port`. Empty: the runner's environment variable `FF_COMPILE_CACHE_URL`, which FF Factory's installer sets per machine. Neither: no shared cache. Nothing in this repository or in a workflow names an address, so a second cache on another network is a change to that machine's config, not to a workflow |
 | `local-dir` | The local cache folder. Empty: `FF_COMPILE_CACHE_DIR`; neither: no local cache |
 | `local-gb` | The local cache's size limit in GB. Empty: `FF_COMPILE_CACHE_GB`, else 10 |
+| `upload-seconds` | The most time `stop` may spend uploading, in seconds. Default 300 |
 | `basedirs` | More folders to treat as the root of a path, one per line. The workspace, `CARGO_HOME` and the runner's temp folder are always in, so the same crate at another path is the same cache key |
 
 ### Which cache a job uses
@@ -95,36 +101,42 @@ its own loopback is `local` too, so `rust-cache` does nothing there: point it at
 - **A machine off the cache's network builds as it always did.** On the `lan` route `start` probes `$server/v1/health` once (curl, 1 second to
   connect, 2 in all, no retry); an unreachable address costs the job about a second, then it carries on with the local
   cache alone, or none.
+- **sccache never writes to the network.** It always runs with `SCCACHE_WEBDAV_RW_MODE=READ_ONLY` and no token, because
+  sccache 0.20.1 waits for a cache write before it answers and its WebDAV client has no timeout: a server that stalls
+  a PUT would hang the cargo build (`SCCACHE_CACHE_READ_TIMEOUT_SECS` covers reads only, and `ignore` ignores errors, not
+  hangs). Nothing secret is in `GITHUB_ENV` or in the sccache server's environment.
 - **Only a push to `main` writes** (the event is `push` and the ref is `refs/heads/main`, whatever the repository's default
-  branch is; the server grants writes to nothing else). Everything else, pull requests included, only reads. The
-  write is proven with the job's GitHub OIDC token (audience `ffcompilecache`), which `start` exchanges at
-  `$server/v1/token` for a short-lived write token and masks. The token is not in `GITHUB_ENV`, and not in the sccache
-  server's environment either, which a compile the server runs (`build.rs`, a proc macro) could read as the same user
-  (`/proc/PID/environ`, macOS `KERN_PROCARGS2`). It goes into a temporary sccache config file (`SCCACHE_CONF`, mode 600,
-  under `RUNNER_TEMP`) that exists only while `sccache --start-server` runs; the server reads it at startup and the file
-  is deleted as soon as the start returns, whatever the outcome (checked with sccache 0.20.1: the server still sends the
-  token afterwards, and its environment holds only the file's path). A process of the same user could read the file during
-  that start, a fraction of a second before any build step runs, and the token itself stays in the server's memory. The
-  later steps see `SCCACHE_WEBDAV_RW_MODE=READ_ONLY` and no token, so an sccache that restarts on its own runs read-only. The job must grant
-  `permissions: id-token: write` for that; without it, or if the server refuses, the shared cache is read-only for the job.
-  The local disk is read-write on that same push and read-only otherwise.
+  branch is; the server grants writes to nothing else). Everything else, pull requests included, only reads. On that
+  push the local disk level is read-write (the machine's `FF_COMPILE_CACHE_DIR`, else a folder under `RUNNER_TEMP`
+  capped by `local-gb`), and `start` records a start marker (a timestamp file). The upload is `stop`'s: it exchanges
+  the job's GitHub OIDC token (audience `ffcompilecache`; the `ACTIONS_ID_TOKEN_REQUEST_*` variables exist in every step of
+  a job with `id-token: write`) at `$server/v1/token` for a short-lived write token, masks both tokens, and keeps them
+  off every command line (curl reads its config from stdin). It then uploads every file in the local cache newer than the
+  marker, sccache's `<dir>/<k0>/<k1>/<key>` to the server's `<prefix>/<k0>/<k1>/<k2>/<key>` (`k2` is the key's third
+  character), each with its own `curl --connect-timeout 2 --max-time 30`. A file over 256 MiB is skipped, and so is one the
+  server already has (a `HEAD` first: with both levels, sccache copies a shared hit into the local disk, and it would
+  otherwise be sent back). Three failures in a row end the upload, and the whole upload has the time limit
+  `upload-seconds`. `stop` prints `uploaded, skipped, failed` counts and the seconds. Without `id-token: write`, or if the
+  server refuses the token, nothing is uploaded and the log says so. A job that does not run `stop` (or runs it without
+  `if: always()` and fails earlier) uploads nothing; the local cache stays for the next job.
 - **Keys never cross repositories.** `SCCACHE_WEBDAV_KEY_PREFIX` is `<owner>_<repo>` of the job's repository.
 
-`start` sets, for the later steps and for the sccache server it starts: `RUSTC_WRAPPER`, `SCCACHE_DIR`,
-`SCCACHE_CACHE_SIZE`, `SCCACHE_LOCAL_RW_MODE`, `SCCACHE_WEBDAV_ENDPOINT` (`$server/cache`, no trailing slash), `SCCACHE_WEBDAV_KEY_PREFIX`, `SCCACHE_WEBDAV_RW_MODE` (always `READ_ONLY` in `GITHUB_ENV`; a writing job starts the server with its WebDAV settings and the token from the config file above, with no `SCCACHE_WEBDAV_*` variable set, because sccache lets those replace the file's section),
+On Windows the paths `start` writes to `GITHUB_ENV` (`SCCACHE_DIR`, `SCCACHE_ERROR_LOG`, the wrapper and the marker) are
+converted with `cygpath -m` when it exists. `start` sets, for the later steps and for the sccache server it starts: `RUSTC_WRAPPER`, `SCCACHE_DIR`,
+`SCCACHE_CACHE_SIZE`, `SCCACHE_LOCAL_RW_MODE`, `SCCACHE_WEBDAV_ENDPOINT` (`$server/cache`, no trailing slash), `SCCACHE_WEBDAV_KEY_PREFIX`, `SCCACHE_WEBDAV_RW_MODE` (always `READ_ONLY`),
 `SCCACHE_WEBDAV_DISABLE_CREATE_DIR`, `SCCACHE_CACHE_READ_TIMEOUT_SECS=5` (a stalled cache read stops holding a compile for a minute; only with a shared cache),
 `SCCACHE_BASEDIRS` (separated by `;` on Windows, `:` elsewhere),
-`SCCACHE_SERVER_PORT` (4300 plus a hash of the runner's name modulo 500: two runners on one machine can collide, and then
-share a server, whatever mode the other job started it in; `start` replaces the server first, and the time limits below
-keep a held port from hanging a job), `SCCACHE_IDLE_TIMEOUT=0` and `SCCACHE_ERROR_LOG`. When both the disk and the server are on, also
+`SCCACHE_SERVER_PORT` (the runner's `FF_SCCACHE_PORT` when the installer set one, which is how two runners on one machine
+get different servers; else 4300 plus a hash of the runner's name modulo 500, which can collide, and then the two share a
+server; `start` replaces the server first, and the time limits below keep a held port from hanging a job), `SCCACHE_IDLE_TIMEOUT=0` and `SCCACHE_ERROR_LOG`. When both the disk and the server are on, also
 `SCCACHE_MULTILEVEL_CHAIN=disk,webdav` and `SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=ignore`; with one level they are left unset
 (sccache 0.20.1 takes a one-entry chain, but it behaves as the plain setting, and the plain read-only modes work). Whether the server started is the exit status of `sccache --start-server` (`--show-stats` exits 0 with zero stats when no
 server runs, so it proves nothing). If it fails (a WebDAV-only cache that answers 503, stalls or is refused, or a port
 held by something that never answers), `RUSTC_WRAPPER` is cleared in `GITHUB_ENV` and the server is stopped, so cargo runs
 `rustc` itself. With a disk cache as well, a 503 does not fail the start (the failures are ignored), and the wrapper
 is kept. Every call of sccache has a time limit, 15 s for `--start-server` (sccache itself gives up after 10 s) and 5 s
-for the others; a start that times out counts as failed. A start that worked sets `FF_RUST_CACHE_ON=1`, and `stop`
-prints the stats only then. `scripts/rust-cache.sh` is the implementation; `scripts/test-rust-cache.sh` tests it offline
+for the others; a start that times out counts as failed. A start that worked sets `FF_RUST_CACHE_ON=1` (and, on a writing job, `FF_RUST_CACHE_UPLOAD`, `FF_RUST_CACHE_SERVER` and
+`FF_RUST_CACHE_MARKER`), and `stop` prints the stats and uploads only then. `scripts/rust-cache.sh` is the implementation; `scripts/test-rust-cache.sh` tests it offline
 against a fake sccache and curl.
 
 ## Rules for changing this repository

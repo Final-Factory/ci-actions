@@ -11,6 +11,14 @@
 # The route is picked by the cache address (cache-route.sh): `local` (a localhost address, or none on an
 # FFBox runner, which is given a localhost one) is the host's folder cache, `lan` a cache server across the
 # network, `none` no address.
+#
+# sccache never writes to the network. sccache 0.20.1 waits for a cache write before it answers the
+# compile, its WebDAV client has no timeout, and the multilevel `ignore` policy ignores errors, not hangs:
+# a server that stalls a PUT would hang the cargo build for good. So the sccache server always runs with
+# SCCACHE_WEBDAV_RW_MODE=READ_ONLY and never holds a write token. A job that may write (a push to
+# refs/heads/main, the one ref the server grants writes to) fills the local disk level during the build and
+# `stop` uploads what is new to the server, each PUT and the whole upload under a time limit.
+#
 # start:
 #   - local: an FFBox job. Its workspace entry from the host's folder cache already holds the warm target
 #     directory, so this says so and does nothing more: no probe, no HTTP, no sccache.
@@ -18,27 +26,18 @@
 #   - lan: the server is probed once with one short curl (1 s to connect, 2 s in all, no retry): an address
 #     that is not on this network costs a job at most two seconds, then the job carries on with the local
 #     cache alone, or with none. none: the local cache alone, or nothing.
-#   - Writing is a push to refs/heads/main, and only then: the server grants writes to that ref alone,
-#     whatever a repository's default branch is, and the client asks for no more. On the server that is proven
-#     with the job's GitHub OIDC token (audience ffcompilecache), exchanged at $server/v1/token for a
-#     short-lived write token, which is masked before anything can print it. The token is not in GITHUB_ENV
-#     and not in the sccache server's environment either (a same-user child compile can read a process's
-#     environment: /proc/PID/environ, macOS KERN_PROCARGS2). It goes into a temporary sccache config file
-#     (SCCACHE_CONF, mode 600, under RUNNER_TEMP) that exists only while `sccache --start-server` runs and is
-#     deleted the moment that returns, whatever the outcome; the server reads it at startup and keeps the
-#     token in its memory. Until then a process of the same user could read the file, which is why it is kept
-#     that short. The server started this way gets its WebDAV settings from that file alone (sccache lets the
-#     SCCACHE_WEBDAV_* variables replace the file's section, so they are unset for that one process). The
-#     later steps are told the server is READ_ONLY with no token, so a server sccache restarts on its own
-#     (one that died) runs read-only. No token (the job lacks `permissions: id-token: write`, or the server
-#     refuses, or the file cannot be written): the server is read-only for this job. The local disk is
-#     read-write only when the job may write.
-#   - Everything else is exported to the job's later steps through GITHUB_ENV, and to the sccache server
-#     started here. The server's start is checked by the exit status of `sccache --start-server` itself
-#     (not by --show-stats, which exits 0 with zero counts when no server is running): a server that will
-#     not start (WebDAV refused, 503, stalled, its port held by something that does not answer) clears
-#     RUSTC_WRAPPER for the later steps, so cargo runs rustc itself instead of calling a wrapper that fails
-#     every compile. A start that succeeds sets FF_RUST_CACHE_ON=1, which `stop` looks for.
+#   - Writing is a push to refs/heads/main, and only then, whatever a repository's default branch is. The
+#     local disk is READ_WRITE on such a job and READ_ONLY on any other. A write job that can reach the
+#     server and has an OIDC token available (`permissions: id-token: write`) will upload at stop: it needs
+#     a local folder to upload from, FF_COMPILE_CACHE_DIR, else a folder of its own under RUNNER_TEMP, and
+#     start records a marker file (FF_RUST_CACHE_MARKER) just before the sccache server starts: everything
+#     in the local cache newer than it is this job's.
+#   - Everything is exported to the job's later steps through GITHUB_ENV, and to the sccache server started
+#     here. The server's start is checked by the exit status of `sccache --start-server` itself (not by
+#     --show-stats, which exits 0 with zero counts when no server is running): a server that will not start
+#     (WebDAV refused, 503, stalled, its port held by something that does not answer) clears RUSTC_WRAPPER
+#     for the later steps, so cargo runs rustc itself instead of calling a wrapper that fails every compile.
+#     A start that succeeds sets FF_RUST_CACHE_ON=1, which `stop` looks for.
 #   - Every call of sccache has a time limit (run_limited below): 15 s for --start-server (sccache gives up
 #     on a server that does not come up after 10 s), 5 s for the others. A start that times out is a failure.
 #     SCCACHE_CACHE_READ_TIMEOUT_SECS=5 keeps a stalled cache read from holding a compile for a minute.
@@ -46,14 +45,29 @@
 #     one-entry chain, but it behaves as the plain setting, which honours the read-only modes too.
 #   - The WebDAV endpoint is $server/cache with no trailing slash: sccache joins it to the key prefix with
 #     a slash of its own, and a trailing one makes every request path /cache//<prefix>/...
-# stop: print the hits, misses and errors and stop the server. Run it with `if: always()`.
+#   - Paths written to GITHUB_ENV are native on Windows (cygpath -m, when there is one): sccache is a
+#     Windows program there.
+# stop: print the hits, misses and errors and stop the server. Run it with `if: always()`. On a write job
+#   that started with FF_RUST_CACHE_UPLOAD=1 it then uploads, with the job's OIDC token (the
+#   ACTIONS_ID_TOKEN_REQUEST_* variables exist in every step of a job with `id-token: write`), exchanged at
+#   $server/v1/token for a short-lived write token, masked and kept off every command line (curl reads its
+#   config from stdin). It uploads each file of the local cache newer than the marker, to the key sccache
+#   itself would read it from. sccache's disk layout is <dir>/<k0>/<k1>/<key> and its WebDAV layout is
+#   <prefix>/<k0>/<k1>/<k2>/<key>, k0 k1 k2 the first three characters of the 64-hex key (checked against
+#   sccache 0.20.1: a file uploaded this way is a hit for a later read-only job). A file the server already
+#   has (a HEAD answers 2xx; sccache copies what it reads from the server into the disk level) is skipped, as
+#   is one over 256 MiB. Each PUT has 2 s to connect and 30 s in all; the upload stops after 3 failures in a
+#   row, and the whole of it is bounded by UPLOAD_SECONDS (300). It never fails the job.
 #
-# Env (from action.yml): VERB (start|stop), SERVER (the cache address), LOCAL_DIR, LOCAL_GB, BASEDIRS (extra sccache base
-# directories, one per line). RUST_CACHE_START_SECS and RUST_CACHE_CALL_SECS (15 and 5) are for the tests. From the runner: GITHUB_EVENT_NAME,
-# GITHUB_REF, GITHUB_REPOSITORY, GITHUB_WORKSPACE, GITHUB_ENV, CARGO_HOME, RUNNER_OS, RUNNER_NAME,
-# RUNNER_TEMP, ACTIONS_ID_TOKEN_REQUEST_URL and ACTIONS_ID_TOKEN_REQUEST_TOKEN (present only when the job
-# has `id-token: write`), FFGHR_GIT_MIRROR (an FFBox runner without an address is route local). From the machine: FF_COMPILE_CACHE_URL, FF_COMPILE_CACHE_DIR,
-# FF_COMPILE_CACHE_GB, FF_SCCACHE. From the start step, for stop: FF_RUST_CACHE_ON.
+# Env (from action.yml): VERB (start|stop), SERVER (the cache address), LOCAL_DIR, LOCAL_GB, BASEDIRS (extra
+# sccache base directories, one per line), UPLOAD_SECONDS. RUST_CACHE_START_SECS and RUST_CACHE_CALL_SECS
+# (15 and 5) are for the tests. From the runner: GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_REPOSITORY,
+# GITHUB_WORKSPACE, GITHUB_ENV, CARGO_HOME, RUNNER_OS, RUNNER_NAME, RUNNER_TEMP, ACTIONS_ID_TOKEN_REQUEST_URL
+# and ACTIONS_ID_TOKEN_REQUEST_TOKEN (present only when the job has `id-token: write`), FFGHR_GIT_MIRROR (an
+# FFBox runner without an address is route local). From the machine: FF_COMPILE_CACHE_URL,
+# FF_COMPILE_CACHE_DIR, FF_COMPILE_CACHE_GB, FF_SCCACHE, FF_SCCACHE_PORT (the installer's unique port for this
+# runner's sccache server; else a hash of the runner's name). From the start step, for stop: FF_RUST_CACHE_ON,
+# FF_RUST_CACHE_UPLOAD, FF_RUST_CACHE_SERVER, FF_RUST_CACHE_MARKER, and the SCCACHE_* it set.
 #
 # Never fails a job for a cache. Only a caller's mistake (an unknown verb) exits non-zero.
 # Plain bash and POSIX tools, so it runs in Git Bash on Windows as well as on macOS and Linux.
@@ -90,6 +104,10 @@ run_limited() {
 }
 startsecs=${RUST_CACHE_START_SECS:-15} callsecs=${RUST_CACHE_CALL_SECS:-5}
 
+# Values that go into a curl config on stdin or into GITHUB_ENV are checked first: a line break or a
+# quote would write a second setting.
+safe() { case "$1" in ''|*[!A-Za-z0-9._~+/=-]*) return 1 ;; esac; }
+
 case "${VERB:-}" in
   start|stop) ;;
   *) echo "::error::rust-cache: verb must be start or stop, not '${VERB:-}'"; exit 2 ;;
@@ -102,14 +120,103 @@ if [ -n "${FF_SCCACHE:-}" ]; then
 fi
 [ -n "$scc" ] || scc=$(command -v sccache 2>/dev/null) || scc=
 
+# ---- stop ----------------------------------------------------------------------------------------
+
+# The OIDC exchange: the job's request token for an identity token (audience ffcompilecache), that for a
+# short-lived write token at $1/v1/token. Both are masked the moment they are known. Sets wtoken, or leaves
+# it empty and says why the job uploads nothing.
+wtoken=
+write_token() {
+  local server=$1 resp jwt t
+  if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+    say "nothing uploaded: this step has no OIDC token (grant 'permissions: id-token: write')"; return 1
+  fi
+  if ! safe "$ACTIONS_ID_TOKEN_REQUEST_TOKEN"; then
+    say "nothing uploaded: the OIDC request token is not one this action can pass on"; return 1
+  fi
+  # Both tokens go through curl's config on stdin, never its arguments.
+  resp=$(printf 'header = "Authorization: Bearer %s"\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+         | curl -fs --max-time 5 -K - "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=ffcompilecache" 2>/dev/null) || resp=
+  jwt=$(printf '%s' "$resp" | sed -n 's/.*"value"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  if safe "$jwt"; then
+    echo "::add-mask::$jwt"
+    resp=$(printf 'header = "Content-Type: text/plain"\ndata-binary = "%s"\n' "$jwt" \
+           | curl -fs --max-time 5 -K - "$server/v1/token" 2>/dev/null) || resp=
+    t=$(printf '%s' "$resp" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+    if safe "$t"; then
+      echo "::add-mask::$t"
+      wtoken=$t
+    fi
+  fi
+  [ -n "$wtoken" ] || { say "nothing uploaded: the server did not grant a write token"; return 1; }
+}
+
+# shellcheck disable=SC2329  # run through run_limited
+# upload_files ENDPOINT PREFIX DIR MARKER TOKEN COUNTFILE: PUT every cache entry under DIR newer than MARKER.
+# Runs under run_limited, so it keeps its counts in COUNTFILE after each file: "uploaded present big failed
+# state", state ok, or fails when it gave up after three failures in a row.
+upload_files() {
+  local ep=$1 prefix=$2 dir=$3 marker=$4 tok=$5 cf=$6
+  local up=0 present=0 big=0 fail=0 consec=0 state=ok f key rel url size
+  printf '0 0 0 0 ok\n' > "$cf"
+  while IFS= read -r f; do
+    key=${f##*/}
+    [ "${#key}" = 64 ] || continue
+    case "$key" in *[!0-9a-f]*) continue ;; esac
+    rel=${f#"$dir"/}
+    [ "$rel" = "${key:0:1}/${key:1:1}/$key" ] || continue
+    url=$ep/$prefix/${key:0:1}/${key:1:1}/${key:2:1}/$key
+    size=$(wc -c < "$f" 2>/dev/null) || continue
+    size=${size// /}
+    if [ "${size:-0}" -gt 268435456 ]; then
+      big=$((big + 1))
+    elif curl -fsI --connect-timeout 2 --max-time 10 "$url" >/dev/null 2>&1; then
+      present=$((present + 1))
+    elif printf 'header = "Authorization: Bearer %s"\n' "$tok" \
+         | curl -fs --connect-timeout 2 --max-time 30 -K - -T "$f" "$url" >/dev/null 2>&1; then
+      up=$((up + 1)); consec=0
+    else
+      fail=$((fail + 1)); consec=$((consec + 1))
+      if [ "$consec" -ge 3 ]; then state=fails; printf '%s %s %s %s %s\n' "$up" "$present" "$big" "$fail" "$state" > "$cf"; return 0; fi
+    fi
+    printf '%s %s %s %s %s\n' "$up" "$present" "$big" "$fail" "$state" > "$cf"
+  done < <(find "$dir" -type f -newer "$marker" 2>/dev/null)
+}
+
+# The upload at the end of a write job.
+upload_main() {
+  local server=${FF_RUST_CACHE_SERVER:-} dir=${SCCACHE_DIR:-} marker=${FF_RUST_CACHE_MARKER:-}
+  local prefix=${SCCACHE_WEBDAV_KEY_PREFIX:-} cap=${UPLOAD_SECONDS:-300} cf up present big fail state rc
+  if [ -z "$server" ] || [ -z "$prefix" ] || [ ! -d "$dir" ] || [ ! -e "$marker" ]; then
+    say "nothing uploaded: the start step left no folder or marker to upload from"; return 0
+  fi
+  case "$cap" in ''|*[!0-9]*|0) warn "upload-seconds '$cap' is not a positive whole number; using 300"; cap=300 ;; esac
+  write_token "$server" || return 0
+  cf=${RUNNER_TEMP:-${TMPDIR:-/tmp}}/sccache-upload-$$.count
+  SECONDS=0
+  run_limited "$cap" upload_files "$server/cache" "$prefix" "$dir" "$marker" "$wtoken" "$cf" 2>/dev/null
+  rc=$?
+  up=0 present=0 big=0 fail=0 state=ok
+  read -r up present big fail state < "$cf" 2>/dev/null
+  rm -f "$cf"
+  say "upload to the shared cache: uploaded $up, skipped $((present + big)) ($present already there, $big over 256 MiB), failed $fail, $SECONDS s"
+  [ "$state" = fails ] && say "the upload gave up after 3 failures in a row"
+  [ "$rc" -ne 0 ] && warn "the upload was stopped at its time limit of $cap s"
+  return 0
+}
+
 if [ "$VERB" = stop ]; then
   if [ "${FF_RUST_CACHE_ON:-}" != 1 ] || [ -z "$scc" ]; then
     say "no compile cache was started; nothing to stop"; exit 0
   fi
   run_limited "$callsecs" "$scc" --show-stats 2>&1 | grep -iE 'hits|misses|errors'
+  # Stopped before the upload, so nothing is still writing the local cache.
   run_limited "$callsecs" "$scc" --stop-server >/dev/null 2>&1
+  [ "${FF_RUST_CACHE_UPLOAD:-}" = 1 ] && upload_main
   exit 0
 fi
+
+# ---- start ---------------------------------------------------------------------------------------
 
 d=${BASH_SOURCE[0]}; case "$d" in */*) d=${d%/*} ;; *) d=. ;; esac
 # shellcheck source=/dev/null
@@ -124,9 +231,10 @@ if [ -z "$scc" ]; then
   say "no sccache here (FF_SCCACHE, or on PATH); building without a compile cache"; exit 0
 fi
 
-# Values that go into a curl config on stdin or into GITHUB_ENV are checked first: a line break or a
-# quote would write a second setting.
-safe() { case "$1" in ''|*[!A-Za-z0-9._~+/=-]*) return 1 ;; esac; }
+# A native path for GITHUB_ENV and the sccache server on Windows, where sccache is a Windows program.
+nativepath() {
+  if [ "${RUNNER_OS:-}" = Windows ] && command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi
+}
 # setenv NAME VALUE: for the sccache server started below and for the job's later steps.
 setenv() {
   case "$2" in *$'\n'*|*$'\r'*) warn "$1 has a line break; not set"; return 1 ;; esac
@@ -149,7 +257,7 @@ if [ "$FF_CACHE_ROUTE" = lan ]; then
 elif [ -n "$addr" ]; then
   warn "the compile cache address is not an http(s) address this action can use; not using it"
 fi
-remote=0 wtoken=
+remote=0
 if [ -n "$server" ]; then
   prefix=${GITHUB_REPOSITORY:-}; prefix=${prefix//\//_}
   if [ -z "$prefix" ]; then
@@ -161,35 +269,22 @@ if [ -n "$server" ]; then
   fi
 fi
 
+# A write job uploads at stop, if the server is there and the job can prove itself to it.
+upload=0
 if [ "$remote" = 1 ] && [ "$write" = 1 ]; then
   if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
     say "the shared cache is read-only for this job: it has no OIDC token (grant 'permissions: id-token: write')"
-  elif ! safe "$ACTIONS_ID_TOKEN_REQUEST_TOKEN"; then
-    say "the shared cache is read-only for this job: the OIDC request token is not one this action can pass on"
   else
-    # Both tokens go through curl's config on stdin, never its arguments, and are masked the moment
-    # they are known.
-    resp=$(printf 'header = "Authorization: Bearer %s"\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-           | curl -fs --max-time 5 -K - "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=ffcompilecache" 2>/dev/null) || resp=
-    jwt=$(printf '%s' "$resp" | sed -n 's/.*"value"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-    if safe "$jwt"; then
-      echo "::add-mask::$jwt"
-      resp=$(printf 'header = "Content-Type: text/plain"\ndata-binary = "%s"\n' "$jwt" \
-             | curl -fs --max-time 5 -K - "$server/v1/token" 2>/dev/null) || resp=
-      t=$(printf '%s' "$resp" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-      if safe "$t"; then
-        echo "::add-mask::$t"
-        wtoken=$t
-      fi
-    fi
-    [ -n "$wtoken" ] || say "the shared cache is read-only for this job: the server did not grant a write token"
+    upload=1
   fi
 fi
 
-# The local cache.
+# The local cache. A job that uploads needs one to upload from, if the machine has none.
+tmpd=${RUNNER_TEMP:-${TMPDIR:-/tmp}}
 ldir=${LOCAL_DIR:-${FF_COMPILE_CACHE_DIR:-}}
+if [ -z "$ldir" ] && [ "$upload" = 1 ]; then ldir=$tmpd/sccache-job-cache; fi
 if [ -n "$ldir" ] && ! mkdir -p "$ldir" 2>/dev/null; then
-  warn "cannot create the local compile cache folder '$ldir'; not using it"; ldir=
+  warn "cannot create the local compile cache folder '$ldir'; not using it"; ldir=; upload=0
 fi
 
 if [ -z "$ldir" ] && [ "$remote" = 0 ]; then
@@ -201,17 +296,14 @@ case "$gb" in ''|*[!0-9]*) warn "local-gb '$gb' is not a whole number; using 10"
 
 mode=READ_ONLY; [ "$write" = 1 ] && mode=READ_WRITE
 if [ -n "$ldir" ]; then
-  setenv SCCACHE_DIR "$ldir"
+  setenv SCCACHE_DIR "$(nativepath "$ldir")"
   setenv SCCACHE_CACHE_SIZE "${gb}G"
   setenv SCCACHE_LOCAL_RW_MODE "$mode"
 fi
-rmode=READ_ONLY
 if [ "$remote" = 1 ]; then
-  [ -n "$wtoken" ] && rmode=READ_WRITE
   setenv SCCACHE_WEBDAV_ENDPOINT "$server/cache"
   setenv SCCACHE_WEBDAV_KEY_PREFIX "$prefix"
-  # Later steps see READ_ONLY and no token whatever this job may do; the server started below gets the
-  # token from a config file, read at its start.
+  # Never anything else, and never a token: see the header.
   setenv SCCACHE_WEBDAV_RW_MODE READ_ONLY
   setenv SCCACHE_WEBDAV_DISABLE_CREATE_DIR true
   setenv SCCACHE_CACHE_READ_TIMEOUT_SECS 5
@@ -229,64 +321,52 @@ addbd "${GITHUB_WORKSPACE:-}"; addbd "${CARGO_HOME:-}"; addbd "${RUNNER_TEMP:-}"
 while IFS= read -r p; do addbd "${p%$'\r'}"; done <<< "${BASEDIRS:-}"
 setenv SCCACHE_BASEDIRS "$bd"
 
-# One sccache server per runner on a machine that has several, on a port the runner's name picks.
-rn=${RUNNER_NAME:-$(hostname 2>/dev/null)}
-sum=$(printf '%s' "$rn" | cksum | cut -d' ' -f1)
-setenv SCCACHE_SERVER_PORT $((4300 + sum % 500))
-setenv SCCACHE_IDLE_TIMEOUT 0
-setenv SCCACHE_ERROR_LOG "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/sccache-error.log"
-
-wrapper=$scc
-if [ "${RUNNER_OS:-}" = Windows ] && command -v cygpath >/dev/null 2>&1; then
-  wrapper=$(cygpath -m "$scc")
+# One sccache server per runner: the port FF Factory's installer gave this runner, else one its name picks
+# (4300 plus a hash modulo 500, which two runners on a machine can share).
+port=
+case "${FF_SCCACHE_PORT:-}" in
+  ''|*[!0-9]*) ;;
+  *) if [ "$FF_SCCACHE_PORT" -ge 1 ] && [ "$FF_SCCACHE_PORT" -le 65535 ]; then port=$FF_SCCACHE_PORT; fi ;;
+esac
+if [ -z "$port" ]; then
+  [ -z "${FF_SCCACHE_PORT:-}" ] || warn "FF_SCCACHE_PORT '$FF_SCCACHE_PORT' is not a port; using one picked by the runner's name"
+  rn=${RUNNER_NAME:-$(hostname 2>/dev/null)}
+  sum=$(printf '%s' "$rn" | cksum | cut -d' ' -f1)
+  port=$((4300 + sum % 500))
 fi
+setenv SCCACHE_SERVER_PORT "$port"
+setenv SCCACHE_IDLE_TIMEOUT 0
+setenv SCCACHE_ERROR_LOG "$(nativepath "$tmpd/sccache-error.log")"
+
+wrapper=$(nativepath "$scc")
 setenv RUSTC_WRAPPER "$wrapper"
 
-# The write token's temporary config file (see the header). Anything in a TOML string that could end it
-# early keeps the job read-only.
-conf=
-if [ -n "$wtoken" ]; then
-  conf=${RUNNER_TEMP:-${TMPDIR:-/tmp}}/sccache-conf-$$.toml
-  case "$server$prefix" in
-    *\"*|*\\*|*\'*) conf= ;;
-    *)
-      if ! ( umask 077; set -C; printf '[cache.webdav]\nendpoint = "%s/cache"\nkey_prefix = "%s"\ntoken = "%s"\ndisable_create_dir = true\n' \
-               "$server" "$prefix" "$wtoken" > "$conf" ) 2>/dev/null || ! chmod 600 "$conf" 2>/dev/null; then
-        rm -f "$conf" 2>/dev/null; conf=
-      fi ;;
-  esac
-  if [ -z "$conf" ]; then
-    wtoken=; rmode=READ_ONLY
-    say "the shared cache is read-only for this job: the token's config file could not be written"
+# A server left by an earlier job on this machine would still hold that job's settings: replace it.
+run_limited "$callsecs" "$scc" --stop-server >/dev/null 2>&1
+# The marker is older than anything this job writes to the local cache.
+marker=
+if [ "$upload" = 1 ]; then
+  marker=$tmpd/sccache-start-marker
+  if : > "$marker" 2>/dev/null; then
+    marker=$(nativepath "$marker")
   else
-    trap 'rm -f "$conf"' EXIT
+    warn "cannot write the upload marker '$marker'; this job will not upload"; marker=; upload=0
   fi
 fi
-
-# A server left by an earlier job on this machine would still hold that job's settings, a write token
-# among them: replace it.
-run_limited "$callsecs" "$scc" --stop-server >/dev/null 2>&1
 # The exit status of --start-server is the check: a WebDAV server that is refused, answers 503 or stalls
 # fails its startup check and the client exits non-zero (or is killed at its time limit), while --show-stats
-# would exit 0 with zero counts either way. With a token the server's WebDAV settings come from the config
-# file alone: sccache lets any SCCACHE_WEBDAV_* variable replace that section, so none may be set.
-started=0
-if (
-  if [ -n "$conf" ]; then
-    unset SCCACHE_WEBDAV_ENDPOINT SCCACHE_WEBDAV_KEY_PREFIX SCCACHE_WEBDAV_RW_MODE \
-          SCCACHE_WEBDAV_DISABLE_CREATE_DIR SCCACHE_WEBDAV_TOKEN
-    export SCCACHE_CONF=$conf
-  fi
-  run_limited "$startsecs" "$scc" --start-server >/dev/null 2>&1
-); then
-  started=1
-fi
-[ -n "$conf" ] && rm -f "$conf"
-if [ "$started" = 1 ]; then
+# would exit 0 with zero counts either way.
+if run_limited "$startsecs" "$scc" --start-server >/dev/null 2>&1; then
   printf 'FF_RUST_CACHE_ON=1\n' >> "$genv"
+  if [ "$upload" = 1 ]; then
+    printf 'FF_RUST_CACHE_UPLOAD=1\nFF_RUST_CACHE_SERVER=%s\nFF_RUST_CACHE_MARKER=%s\n' "$server" "$marker" >> "$genv"
+  fi
   lsum=none rsum=none
   [ -n "$ldir" ] && lsum="$ldir ($mode)"
-  [ "$remote" = 1 ] && rsum="$server ($rmode)"
+  if [ "$remote" = 1 ]; then
+    rsum="$server (READ_ONLY)"
+    [ "$upload" = 1 ] && rsum="$rsum; this job uploads its new entries at stop"
+  fi
   say "sccache is on: local $lsum, shared $rsum"
 else
   # Later steps get an empty wrapper: cargo runs rustc itself.
