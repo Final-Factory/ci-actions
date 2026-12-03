@@ -11,7 +11,8 @@
 # rebuild-caches.yml on its default branch, by schedule or by hand).
 #
 # Writes to $GITHUB_OUTPUT:
-#   ffbox=true|false   whether this is an FFBox runner (FFGHR_GIT_MIRROR, set only by the FFBox host)
+#   ffbox=true|false   true when the host folder cache is used: an FFBox runner (FFGHR_GIT_MIRROR, set only by
+#                      the FFBox host) on route local. A LAN address (SERVER or FF_COMPILE_CACHE_URL) gives false.
 #   branch=<key>       the job's own branch as a cache key (FFBox only)
 #
 # Env: VERB (restore|save), SCOPE (the cache scope: the Unity version for the game, a job kind for ffu),

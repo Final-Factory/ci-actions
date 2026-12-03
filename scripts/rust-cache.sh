@@ -18,14 +18,19 @@
 #   - lan: the server is probed once with one short curl (1 s to connect, 2 s in all, no retry): an address
 #     that is not on this network costs a job at most two seconds, then the job carries on with the local
 #     cache alone, or with none. none: the local cache alone, or nothing.
-#   - Writing is a push to the repository's default branch, and only then. On the server that is proven
+#   - Writing is a push to refs/heads/main, and only then: the server grants writes to that ref alone,
+#     whatever a repository's default branch is, and the client asks for no more. On the server that is proven
 #     with the job's GitHub OIDC token (audience ffcompilecache), exchanged at $server/v1/token for a
-#     short-lived write token, which is masked before anything can print it and handed to sccache only in
-#     the environment. No token (the job lacks `permissions: id-token: write`, or the server refuses):
+#     short-lived write token, which is masked before anything can print it and handed to the sccache
+#     server started here, in that process's environment alone: never in GITHUB_ENV, so a later step's
+#     build.rs or proc macro cannot read it. The later steps are told the server is READ_ONLY, so a server
+#     sccache restarts on its own (one that died) runs read-only. No token (the job lacks `permissions: id-token: write`, or the server refuses):
 #     the server is read-only for this job. The local disk is read-write only when the job may write.
-#   - Everything is exported to the job's later steps through GITHUB_ENV, and to the sccache server
-#     started here, which is checked; a server that will not start clears RUSTC_WRAPPER so cargo is not
-#     left calling a wrapper that fails every compile.
+#   - Everything else is exported to the job's later steps through GITHUB_ENV, and to the sccache server
+#     started here. The server's start is checked by the exit status of `sccache --start-server` itself
+#     (not by --show-stats, which exits 0 with zero counts when no server is running): a server that will
+#     not start (WebDAV refused, 503, stalled) clears RUSTC_WRAPPER for the later steps, so cargo runs
+#     rustc itself instead of calling a wrapper that fails every compile.
 #   - SCCACHE_MULTILEVEL_* is set only when both the disk and the server are on: sccache 0.20.1 takes a
 #     one-entry chain, but it behaves as the plain setting, which honours the read-only modes too.
 #   - The WebDAV endpoint is $server/cache with no trailing slash: sccache joins it to the key prefix with
@@ -33,7 +38,7 @@
 # stop: print the hits, misses and errors and stop the server. Run it with `if: always()`.
 #
 # Env (from action.yml): VERB (start|stop), SERVER (the cache address), LOCAL_DIR, LOCAL_GB, BASEDIRS (extra sccache base
-# directories, one per line), DEFAULT_BRANCH (the repository's). From the runner: GITHUB_EVENT_NAME,
+# directories, one per line). From the runner: GITHUB_EVENT_NAME,
 # GITHUB_REF, GITHUB_REPOSITORY, GITHUB_WORKSPACE, GITHUB_ENV, CARGO_HOME, RUNNER_OS, RUNNER_NAME,
 # RUNNER_TEMP, ACTIONS_ID_TOKEN_REQUEST_URL and ACTIONS_ID_TOKEN_REQUEST_TOKEN (present only when the job
 # has `id-token: write`), FFGHR_GIT_MIRROR (an FFBox runner without an address is route local). From the machine: FF_COMPILE_CACHE_URL, FF_COMPILE_CACHE_DIR,
@@ -91,10 +96,10 @@ setenv() {
   printf '%s=%s\n' "$1" "$2" >> "$genv"
 }
 
-# The write rule: a push to the repository's default branch.
+# The write rule: a push to refs/heads/main (lothsahn: "Only CI builds of merged main may write"), the
+# one ref the server grants a write token to; a repository whose default branch is another gets no writes.
 write=0
-if [ "${GITHUB_EVENT_NAME:-}" = push ] && [ -n "${DEFAULT_BRANCH:-}" ] \
-   && [ "${GITHUB_REF:-}" = "refs/heads/$DEFAULT_BRANCH" ]; then
+if [ "${GITHUB_EVENT_NAME:-}" = push ] && [ "${GITHUB_REF:-}" = refs/heads/main ]; then
   write=1
 fi
 
@@ -167,8 +172,9 @@ if [ "$remote" = 1 ]; then
   [ -n "$wtoken" ] && rmode=READ_WRITE
   setenv SCCACHE_WEBDAV_ENDPOINT "$server/cache"
   setenv SCCACHE_WEBDAV_KEY_PREFIX "$prefix"
-  setenv SCCACHE_WEBDAV_RW_MODE "$rmode"
-  [ -n "$wtoken" ] && setenv SCCACHE_WEBDAV_TOKEN "$wtoken"
+  # Later steps see READ_ONLY and no token whatever this job may do; the server started below gets the
+  # real mode and the token in its own environment.
+  setenv SCCACHE_WEBDAV_RW_MODE READ_ONLY
   setenv SCCACHE_WEBDAV_DISABLE_CREATE_DIR true
 fi
 if [ -n "$ldir" ] && [ "$remote" = 1 ]; then
@@ -200,8 +206,16 @@ setenv RUSTC_WRAPPER "$wrapper"
 # A server left by an earlier job on this machine would still hold that job's settings, a write token
 # among them: replace it.
 "$scc" --stop-server >/dev/null 2>&1
-"$scc" --start-server >/dev/null 2>&1
-if "$scc" --show-stats >/dev/null 2>&1; then
+# The server's own environment is the only place the write token and READ_WRITE are. The exit status of
+# --start-server is the check: a WebDAV server that is refused, answers 503 or stalls fails its startup
+# check and the client exits non-zero, while --show-stats would exit 0 with zero counts either way.
+if (
+  if [ "$remote" = 1 ]; then
+    export SCCACHE_WEBDAV_RW_MODE="$rmode"
+    [ -n "$wtoken" ] && export SCCACHE_WEBDAV_TOKEN="$wtoken"
+  fi
+  exec "$scc" --start-server >/dev/null 2>&1
+); then
   lsum=none rsum=none
   [ -n "$ldir" ] && lsum="$ldir ($mode)"
   [ "$remote" = 1 ] && rsum="$server ($rmode)"
@@ -209,7 +223,7 @@ if "$scc" --show-stats >/dev/null 2>&1; then
 else
   # Later steps get an empty wrapper: cargo runs rustc itself.
   printf 'RUSTC_WRAPPER=\n' >> "$genv"
-  warn "the sccache server did not start; building without a compile cache"
+  warn "the sccache server did not start (see ${SCCACHE_ERROR_LOG:-its error log}); building without a compile cache"
   "$scc" --stop-server >/dev/null 2>&1
 fi
 exit 0

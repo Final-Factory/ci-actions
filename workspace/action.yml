@@ -24,11 +24,11 @@ inputs:
     description: "save: tar patterns, relative to the workspace (./target/tmp), one per line, left out of the entry."
     default: ''
   server:
-    description: "The cache address. Empty: the runner's FF_COMPILE_CACHE_URL. A localhost one (FFBox runners are given one), or none on an FFBox runner, uses the host's folder cache; a network address does nothing here."
+    description: "The cache address. Empty: the runner's FF_COMPILE_CACHE_URL. A localhost one (FFBox runners are given one), or none on an FFBox runner, uses the host's folder cache; a network (LAN) address turns the host workspace cache off: this action does nothing."
     default: ''
 outputs:
   ffbox:
-    description: "'true' on an FFBox runner."
+    description: "'true' when the host folder cache is used (FFBox runner, route local); 'false' otherwise, including an FFBox runner given a LAN cache address."
     value: ${{ steps.ws.outputs.ffbox }}
   branch:
     description: The job's branch as a cache key (FFBox only).

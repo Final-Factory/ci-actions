@@ -34,14 +34,16 @@ ff-factory's vm-scripts plan does) sees only the head's last commit then; the pu
 merge.
 
 An FFBox runner is recognised by `FFGHR_GIT_MIRROR`, which only the FFBox host sets when it starts
-the container. Each action but `rust-cache` has an output `ffbox` saying which branch it took.
+the container. Each action but `rust-cache` has an output `ffbox`: `true` when the host's folder cache is used (an FFBox
+runner on the `local` route), `false` otherwise, including an FFBox runner given a network (LAN) cache address, where the
+host workspace cache is off (see "Which cache a job uses").
 
 ## The shared Rust compile cache (`rust-cache`)
 
 ```yaml
 permissions:
   contents: read
-  id-token: write      # only so a push to the default branch can prove itself to the cache server
+  id-token: write      # only so a push to main can prove itself to the cache server
 jobs:
   build:
     runs-on: ${{ vars.FF_LINUX_RUNNER || 'ffgithubrunners' }}
@@ -88,26 +90,31 @@ its own loopback is `local` too, so `rust-cache` does nothing there: point it at
 `FF_SCCACHE` (also from the installer) is the sccache to run, else the one on `PATH`; with neither, `start` does nothing.
 
 - **FFBox runners do nothing.** Their address is a localhost one (route `local`), so they keep using the host's folder
-  cache through `workspace`, and get no slower.
+  cache through `workspace`, and get no slower. A LAN address on an FFBox runner, in `server:` or in `FF_COMPILE_CACHE_URL`,
+  turns the host workspace cache off: `workspace` does nothing (`ffbox=false`) and `rust-cache` uses the network cache.
 - **A machine off the cache's network builds as it always did.** On the `lan` route `start` probes `$server/v1/health` once (curl, 1 second to
   connect, 2 in all, no retry); an unreachable address costs the job about a second, then it carries on with the local
   cache alone, or none.
-- **Only a push to the repository's default branch writes.** Everything else, pull requests included, only reads. The
+- **Only a push to `main` writes** (the event is `push` and the ref is `refs/heads/main`, whatever the repository's default
+  branch is; the server grants writes to nothing else). Everything else, pull requests included, only reads. The
   write is proven with the job's GitHub OIDC token (audience `ffcompilecache`), which `start` exchanges at
-  `$server/v1/token` for a short-lived write token, masks, and hands only to sccache. The job must grant
+  `$server/v1/token` for a short-lived write token, masks, and hands only to the environment of the `--start-server`
+  process. It is not written to `GITHUB_ENV`, so later steps (`build.rs`, proc macros) cannot read it; they see
+  `SCCACHE_WEBDAV_RW_MODE=READ_ONLY`, so an sccache that restarts on its own runs read-only. The job must grant
   `permissions: id-token: write` for that; without it, or if the server refuses, the shared cache is read-only for the job.
   The local disk is read-write on that same push and read-only otherwise.
 - **Keys never cross repositories.** `SCCACHE_WEBDAV_KEY_PREFIX` is `<owner>_<repo>` of the job's repository.
 
 `start` sets, for the later steps and for the sccache server it starts: `RUSTC_WRAPPER`, `SCCACHE_DIR`,
-`SCCACHE_CACHE_SIZE`, `SCCACHE_LOCAL_RW_MODE`, `SCCACHE_WEBDAV_ENDPOINT` (`$server/cache`, no trailing slash), `SCCACHE_WEBDAV_KEY_PREFIX`, `SCCACHE_WEBDAV_RW_MODE`,
-`SCCACHE_WEBDAV_TOKEN` (a writing job only), `SCCACHE_WEBDAV_DISABLE_CREATE_DIR`,
+`SCCACHE_CACHE_SIZE`, `SCCACHE_LOCAL_RW_MODE`, `SCCACHE_WEBDAV_ENDPOINT` (`$server/cache`, no trailing slash), `SCCACHE_WEBDAV_KEY_PREFIX`, `SCCACHE_WEBDAV_RW_MODE` (always `READ_ONLY` in `GITHUB_ENV`; a writing job starts the server with `READ_WRITE` and `SCCACHE_WEBDAV_TOKEN` in that process alone),
+`SCCACHE_WEBDAV_DISABLE_CREATE_DIR`,
 `SCCACHE_BASEDIRS` (separated by `;` on Windows, `:` elsewhere),
 `SCCACHE_SERVER_PORT` (4300 plus a hash of the runner's name modulo 500, so runners on one machine do not share a
 server), `SCCACHE_IDLE_TIMEOUT=0` and `SCCACHE_ERROR_LOG`. When both the disk and the server are on, also
 `SCCACHE_MULTILEVEL_CHAIN=disk,webdav` and `SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=ignore`; with one level they are left unset
-(sccache 0.20.1 takes a one-entry chain, but it behaves as the plain setting, and the plain read-only modes work). If the sccache server will not start, `RUSTC_WRAPPER` is cleared
-so cargo runs `rustc` itself. `scripts/rust-cache.sh` is the implementation; `scripts/test-rust-cache.sh` tests it offline
+(sccache 0.20.1 takes a one-entry chain, but it behaves as the plain setting, and the plain read-only modes work). Whether the server started is the exit status of `sccache --start-server` (`--show-stats` exits 0 with zero stats when no
+server runs, so it proves nothing). If it fails (WebDAV answering 503, stalling, refused), `RUSTC_WRAPPER` is cleared in
+`GITHUB_ENV` and the server is stopped, so cargo runs `rustc` itself. `scripts/rust-cache.sh` is the implementation; `scripts/test-rust-cache.sh` tests it offline
 against a fake sccache and curl.
 
 ## Rules for changing this repository

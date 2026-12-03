@@ -7,16 +7,25 @@ pass=0 fail=0
 check() { if [ "$2" = "$3" ]; then pass=$((pass + 1)); echo "  ok   $1"; else fail=$((fail + 1)); echo "  FAIL $1: got [$2], want [$3]"; fi; }
 
 mkdir -p "$tmp/bin" "$tmp/binc"
-# The fake sccache logs its arguments; --start-server also records the environment it was started with;
-# --show-stats prints stats, or fails when SCC_STATS_FAIL=1.
+# The fake sccache logs its arguments and keeps one bit of state, whether a server is up (scc.up). --start-server
+# records the environment it was started with, and fails when SCC_START_FAIL=1 (the server did not come up).
+# --show-stats prints stats, but as the real 0.20.1 does exits 0 with zero counts when no server is up.
 cat > "$tmp/bin/sccache" <<'FAKE'
 #!/usr/bin/env bash
 echo "$*" >> "$TMPD/scc.log"
 case "$1" in
-  --start-server) env | grep -E '^(SCCACHE_|RUSTC_WRAPPER)' | sort > "$TMPD/scc.env" ;;
+  --start-server)
+    [ "${SCC_START_FAIL:-0}" = 1 ] && { echo "sccache: error: Server startup failed" >&2; exit 1; }
+    env | grep -E '^(SCCACHE_|RUSTC_WRAPPER)' | sort > "$TMPD/scc.env"
+    [ "${SCC_DIES:-0}" = 1 ] || : > "$TMPD/scc.up" ;;
+  --stop-server) rm -f "$TMPD/scc.up" ;;
   --show-stats)
     [ "${SCC_STATS_FAIL:-0}" = 1 ] && exit 1
-    printf 'Compile requests   12\nCache hits   9\nCache misses   3\nCache write errors   0\nCache location   fake\n' ;;
+    if [ -e "$TMPD/scc.up" ]; then
+      printf 'Compile requests   12\nCache hits   9\nCache misses   3\nCache write errors   0\nCache location   fake\n'
+    else
+      printf 'Compile requests   0\nCache hits   0\nCache misses   0\nCache write errors   0\nCache location   \n'
+    fi ;;
 esac
 exit 0
 FAKE
@@ -43,19 +52,20 @@ cp "$tmp/bin/curl" "$tmp/binc/curl"
 chmod +x "$tmp/bin/sccache" "$tmp/bin/curl" "$tmp/binc/curl"
 
 run() {   # env assignments... ; prints the script's exit status
-  : > "$tmp/genv"; : > "$tmp/log"; rm -f "$tmp/scc.log" "$tmp/scc.env" "$tmp/curl.log" "$tmp/curl.stdin"
+  : > "$tmp/genv"; : > "$tmp/log"; rm -f "$tmp/scc.log" "$tmp/scc.env" "$tmp/scc.up" "$tmp/curl.log" "$tmp/curl.stdin"
   (
     # Whatever the machine running the tests already has set must not reach the script.
-    for v in VERB SERVER LOCAL_DIR LOCAL_GB BASEDIRS DEFAULT_BRANCH CARGO_HOME FFGHR_GIT_MIRROR SCCACHE_SERVER_PORT \
+    for v in VERB SERVER LOCAL_DIR LOCAL_GB BASEDIRS CARGO_HOME FFGHR_GIT_MIRROR SCCACHE_SERVER_PORT \
              ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN FF_COMPILE_CACHE_URL FF_COMPILE_CACHE_DIR \
-             FF_COMPILE_CACHE_GB FF_SCCACHE HEALTH OIDC TOKEN SCC_STATS_FAIL; do unset "$v"; done
+             FF_COMPILE_CACHE_GB FF_SCCACHE HEALTH OIDC TOKEN SCC_START_FAIL SCC_STATS_FAIL SCC_DIES; do unset "$v"; done
     env PATH="$tmp/bin:/usr/bin:/bin" TMPD="$tmp" GITHUB_ENV="$tmp/genv" \
         GITHUB_REPOSITORY=Final-Factory/ffu GITHUB_WORKSPACE=/w/ffu RUNNER_TEMP=/w/_temp RUNNER_NAME=r1 \
-        RUNNER_OS=Linux DEFAULT_BRANCH=main GITHUB_EVENT_NAME=pull_request GITHUB_REF=refs/pull/7/merge \
+        RUNNER_OS=Linux GITHUB_EVENT_NAME=pull_request GITHUB_REF=refs/pull/7/merge \
         VERB=start "$@" "$here/rust-cache.sh" > "$tmp/log" 2>&1
   )
   echo $?
 }
+senv() { sed -n "s/^$1=//p" "$tmp/scc.env" | tail -n 1; }   # what the sccache server was started with
 genv() { sed -n "s/^$1=//p" "$tmp/genv" | tail -n 1; }   # the last value written to GITHUB_ENV
 exists() { [ -e "$1" ] && echo yes || echo no; }
 count() { [ -f "$2" ] || { echo 0; return; }; grep -c -- "$1" "$2" || true; }
@@ -116,7 +126,7 @@ check "the server is started and its wrapper set" "$(genv RUSTC_WRAPPER)" "$tmp/
 check "the server was started with the settings" "$(grep -c '^SCCACHE_DIR=' "$tmp/scc.env")" 1
 check "limit defaults to 10G" "$(genv SCCACHE_CACHE_SIZE)" 10G
 
-echo "server unreachable, a push to the default branch"
+echo "server unreachable, a push to main"
 run "${PUSH[@]}" SERVER=$S FF_COMPILE_CACHE_DIR="$tmp/c" FF_COMPILE_CACHE_GB=25 "${OIDCENV[@]}" >/dev/null
 check "the local disk is read-write" "$(genv SCCACHE_LOCAL_RW_MODE)" READ_WRITE
 check "limit from FF_COMPILE_CACHE_GB" "$(genv SCCACHE_CACHE_SIZE)" 25G
@@ -126,17 +136,18 @@ check "local-gb input beats FF_COMPILE_CACHE_GB" "$(genv SCCACHE_CACHE_SIZE)" 3G
 run FF_COMPILE_CACHE_DIR="$tmp/c" LOCAL_GB=lots >/dev/null
 check "a bad local-gb: 10G, warned" "$(genv SCCACHE_CACHE_SIZE) $(count '^::warning::' "$tmp/log")" "10G 1"
 
-echo "push to the default branch, token granted"
+echo "push to main, token granted"
 check "exits 0" "$(run "${PUSH[@]}" SERVER=$S/ HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" "${OIDCENV[@]}")" 0
 check "both levels" "$(genv SCCACHE_MULTILEVEL_CHAIN)" disk,webdav
 check "remote write errors ignored, as both levels are on" "$(genv SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY)" ignore
 check "local read-write" "$(genv SCCACHE_LOCAL_RW_MODE)" READ_WRITE
-check "remote read-write" "$(genv SCCACHE_WEBDAV_RW_MODE)" READ_WRITE
+check "the server is started read-write" "$(senv SCCACHE_WEBDAV_RW_MODE)" READ_WRITE
+check "the later steps are told READ_ONLY (a server restarted on its own runs read-only)" "$(genv SCCACHE_WEBDAV_RW_MODE)" READ_ONLY
 check "endpoint is the server's /cache, no trailing slash (the input's is dropped too)" "$(genv SCCACHE_WEBDAV_ENDPOINT)" "$S/cache"
 check "keys prefixed by owner_repo" "$(genv SCCACHE_WEBDAV_KEY_PREFIX)" Final-Factory_ffu
 check "no directory creation" "$(genv SCCACHE_WEBDAV_DISABLE_CREATE_DIR)" true
-check "the token is exported to later steps" "$(genv SCCACHE_WEBDAV_TOKEN)" wtok-SECRET_123
-check "and to the sccache server" "$(grep -c '^SCCACHE_WEBDAV_TOKEN=wtok-SECRET_123$' "$tmp/scc.env")" 1
+check "the token is not in GITHUB_ENV, where a later step's build.rs could read it" "$(grep -c 'wtok-SECRET_123\|WEBDAV_TOKEN' "$tmp/genv")" 0
+check "it is in the sccache server's environment" "$(senv SCCACHE_WEBDAV_TOKEN)" wtok-SECRET_123
 check "the token is masked" "$(count '^::add-mask::wtok-SECRET_123$' "$tmp/log")" 1
 check "the OIDC token is masked too" "$(count '^::add-mask::hdr.payload.sig$' "$tmp/log")" 1
 check "each mask comes before any other mention" "$(grep -n 'wtok-SECRET_123\|hdr.payload.sig' "$tmp/log" | cut -d: -f1 | tr '\n' ' ')" "$(grep -n 'add-mask' "$tmp/log" | cut -d: -f1 | tr '\n' ' ')"
@@ -147,36 +158,38 @@ check "the OIDC token was asked for the audience" "$(grep -c 'idtoken?api-versio
 check "and posted to /v1/token" "$(grep -c "^-fs --max-time 5 -K - $S/v1/token\$" "$tmp/curl.log")" 1
 check "the OIDC token is the body" "$(grep -c '^data-binary = "hdr.payload.sig"$' "$tmp/curl.stdin")" 1
 
-echo "push to the default branch, token refused"
+echo "push to main, token refused"
 check "exits 0" "$(run "${PUSH[@]}" SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" "${OIDCENV[@]}" TOKEN=no)" 0
-check "remote read-only" "$(genv SCCACHE_WEBDAV_RW_MODE)" READ_ONLY
+check "remote read-only" "$(senv SCCACHE_WEBDAV_RW_MODE)" READ_ONLY
 check "no token exported" "$(count WEBDAV_TOKEN "$tmp/genv")" 0
 check "says so" "$(count 'did not grant a write token' "$tmp/log")" 1
 check "the local disk is still read-write" "$(genv SCCACHE_LOCAL_RW_MODE)" READ_WRITE
-check "the OIDC request failing: read-only as well" "$(run "${PUSH[@]}" SERVER=$S HEALTH=1 "${OIDCENV[@]}" OIDC=0 >/dev/null; genv SCCACHE_WEBDAV_RW_MODE)" READ_ONLY
+check "the OIDC request failing: read-only as well" "$(run "${PUSH[@]}" SERVER=$S HEALTH=1 "${OIDCENV[@]}" OIDC=0 >/dev/null; senv SCCACHE_WEBDAV_RW_MODE)" READ_ONLY
 check "a token with a line break in it is refused" "$(run "${PUSH[@]}" SERVER=$S HEALTH=1 "${OIDCENV[@]}" TOKEN=evil >/dev/null; count WEBDAV_TOKEN "$tmp/genv")" 0
 check "remote only: no multi-level settings" "$(count MULTILEVEL "$tmp/genv")" 0
 check "remote only: no local settings" "$(count SCCACHE_DIR "$tmp/genv")" 0
 
-echo "push to the default branch, the job has no id-token permission"
+echo "push to main, the job has no id-token permission"
 run "${PUSH[@]}" SERVER=$S HEALTH=1 >/dev/null
-check "read-only" "$(genv SCCACHE_WEBDAV_RW_MODE)" READ_ONLY
+check "read-only" "$(senv SCCACHE_WEBDAV_RW_MODE)" READ_ONLY
 check "the log names the permission" "$(count 'id-token: write' "$tmp/log")" 1
 check "no token request" "$(count . "$tmp/curl.log")" 1
 
-echo "never a token unless it is a push to the default branch"
+echo "never a token unless it is a push to main"
 run SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" "${OIDCENV[@]}" >/dev/null
 check "pull request: only the probe" "$(count . "$tmp/curl.log")" 1
-check "pull request: remote read-only" "$(genv SCCACHE_WEBDAV_RW_MODE)" READ_ONLY
+check "pull request: remote read-only" "$(senv SCCACHE_WEBDAV_RW_MODE)" READ_ONLY
 check "pull request: local read-only" "$(genv SCCACHE_LOCAL_RW_MODE)" READ_ONLY
 run GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/feature SERVER=$S HEALTH=1 "${OIDCENV[@]}" >/dev/null
 check "push to another branch: only the probe" "$(count . "$tmp/curl.log")" 1
 run GITHUB_EVENT_NAME=schedule GITHUB_REF=refs/heads/main SERVER=$S HEALTH=1 "${OIDCENV[@]}" >/dev/null
-check "a schedule on the default branch: only the probe" "$(count . "$tmp/curl.log")" 1
-run GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main DEFAULT_BRANCH= SERVER=$S HEALTH=1 "${OIDCENV[@]}" >/dev/null
-check "no default branch known: only the probe" "$(count . "$tmp/curl.log")" 1
-run GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/master DEFAULT_BRANCH=master SERVER=$S HEALTH=1 "${OIDCENV[@]}" >/dev/null
-check "the default branch is the repository's, not 'main'" "$(genv SCCACHE_WEBDAV_RW_MODE)" READ_WRITE
+check "a schedule on main: only the probe" "$(count . "$tmp/curl.log")" 1
+run GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/master SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" "${OIDCENV[@]}" >/dev/null
+check "a push to master (a repository whose default branch it is): no token asked for" "$(count . "$tmp/curl.log")" 1
+check "  the remote is read-only" "$(grep -c '^SCCACHE_WEBDAV_RW_MODE=READ_ONLY$' "$tmp/scc.env")" 1
+check "  and so is the local disk" "$(genv SCCACHE_LOCAL_RW_MODE)" READ_ONLY
+run GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main DEFAULT_BRANCH=develop SERVER=$S HEALTH=1 "${OIDCENV[@]}" >/dev/null
+check "main is the one ref that writes, whatever the repository's default branch" "$(grep -c '^SCCACHE_WEBDAV_RW_MODE=READ_WRITE$' "$tmp/scc.env")" 1
 
 echo "the server input and the runner's address"
 run SERVER=http://in:1 FF_COMPILE_CACHE_URL=http://env:2 HEALTH=1 >/dev/null
@@ -205,12 +218,17 @@ run FF_COMPILE_CACHE_DIR="$tmp/c" RUNNER_NAME=r1 >/dev/null
 check "set by the runner's name: the same name, the same port" "$(genv SCCACHE_SERVER_PORT)" "$p1"
 check "never idles out" "$(genv SCCACHE_IDLE_TIMEOUT)" 0
 check "error log under the runner's temp folder" "$(genv SCCACHE_ERROR_LOG)" /w/_temp/sccache-error.log
-check "an earlier server is replaced, then started" "$(tr '\n' ' ' < "$tmp/scc.log" | sed 's/ $//')" "--stop-server --start-server --show-stats"
+check "an earlier server is replaced, then started" "$(tr '\n' ' ' < "$tmp/scc.log" | sed 's/ $//')" "--stop-server --start-server"
 
 echo "an sccache server that will not start"
-check "exits 0" "$(run FF_COMPILE_CACHE_DIR="$tmp/c" SCC_STATS_FAIL=1)" 0
+check "exits 0" "$(run FF_COMPILE_CACHE_DIR="$tmp/c" SCC_START_FAIL=1)" 0
 check "RUSTC_WRAPPER is cleared for the later steps" "$(tail -n 1 "$tmp/genv")" "RUSTC_WRAPPER="
 check "says so" "$(count 'did not start' "$tmp/log")" 1
+check "a failed start is followed by a stop" "$(tr '\n' ' ' < "$tmp/scc.log" | sed 's/ $//')" "--stop-server --start-server --stop-server"
+check "the token is not exported then either" "$(run "${PUSH[@]}" SERVER=$S HEALTH=1 "${OIDCENV[@]}" SCC_START_FAIL=1 >/dev/null; grep -c 'wtok-SECRET_123' "$tmp/genv")" 0
+check "  and the wrapper is cleared" "$(tail -n 1 "$tmp/genv")" "RUSTC_WRAPPER="
+check "only the start's exit status decides: a server that is not up but whose start succeeded keeps the wrapper (--show-stats would read zeros either way)" "$(run FF_COMPILE_CACHE_DIR="$tmp/c" SCC_DIES=1 >/dev/null; tail -n 1 "$tmp/genv")" "RUSTC_WRAPPER=$tmp/bin/sccache"
+check "the stats are never asked for at start" "$(run FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null; count -- '--show-stats' "$tmp/scc.log")" 0
 
 echo "stop"
 check "exits 0" "$(run VERB=stop SCCACHE_SERVER_PORT=4400)" 0

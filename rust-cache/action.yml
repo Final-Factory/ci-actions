@@ -4,7 +4,7 @@ description: >
   network, the shared compile cache server. The route is picked by the cache address: a localhost one
   (FFBox runners are given one) is the host's folder cache, whose workspace entry already holds the warm
   target directory, so this does nothing there; a network address is the shared server; none is the local
-  disk alone. Everyone reads; only a push to the default branch writes. A machine with neither a cache
+  disk alone. Everyone reads; only a push to main writes. A machine with neither a cache
   folder nor a reachable server builds as it always did. Never fails a job for a cache.
 inputs:
   verb:
@@ -34,5 +34,4 @@ runs:
         LOCAL_DIR: ${{ inputs.local-dir }}
         LOCAL_GB: ${{ inputs.local-gb }}
         BASEDIRS: ${{ inputs.basedirs }}
-        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       run: '"$GITHUB_ACTION_PATH/../scripts/rust-cache.sh"'
