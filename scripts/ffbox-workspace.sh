@@ -19,7 +19,9 @@
 # and BASE_REF (github.head_ref / base_ref), REF_NAME (github.ref_name), FALLBACK (restore: branches to
 # try after the job's own and its pull request's base, space or newline separated), TARGET (restore: a
 # target cache to try first), EXCLUDE (save: tar patterns relative to the workspace, one per line),
-# FFGHR_WORKSPACE (the image's script; overridable for the tests).
+# FFGHR_WORKSPACE (the image's script; overridable for the tests), SERVER (the cache address, else the
+# runner's FF_COMPILE_CACHE_URL; see cache-route.sh: only a localhost address, or none on an FFBox runner,
+# uses the host's folder cache).
 #
 # Never fails a job for a cache: a missing cache is a cold job, a refused save stages nothing. Only a
 # caller's mistake (an unknown verb, no scope) exits non-zero.
@@ -34,9 +36,21 @@ esac
 if [ -z "${SCOPE:-}" ]; then
   echo "::error::workspace: scope is required"; exit 2
 fi
-if [ -z "${FFGHR_GIT_MIRROR:-}" ] || [ ! -x "$ws" ]; then
+# The route is picked by the cache address (w7864): a localhost one, or none while FFGHR_GIT_MIRROR is set,
+# is the host's folder cache, which is all this does. A network address or none is a cache server for
+# something else; whole workspaces are not served over the LAN, so it does nothing there, as off FFBox.
+# Sourcing the helper and asking runs no external command.
+d=${BASH_SOURCE[0]}; case "$d" in */*) d=${d%/*} ;; *) d=. ;; esac
+# shellcheck source=/dev/null
+. "$d/cache-route.sh"
+ff_cache_route "${SERVER:-${FF_COMPILE_CACHE_URL:-}}"
+if [ "$FF_CACHE_ROUTE" != local ] || [ -z "${FFGHR_GIT_MIRROR:-}" ] || [ ! -x "$ws" ]; then
   echo "ffbox=false" >> "$out"
-  echo "not an FFBox runner: no host cache, nothing to $VERB"
+  if [ -n "${FFGHR_GIT_MIRROR:-}" ] && [ "$FF_CACHE_ROUTE" != local ]; then
+    echo "the cache address is not a localhost one (route $FF_CACHE_ROUTE): no host workspace cache, nothing to $VERB"
+  else
+    echo "not an FFBox runner: no host cache, nothing to $VERB"
+  fi
   exit 0
 fi
 echo "ffbox=true" >> "$out"

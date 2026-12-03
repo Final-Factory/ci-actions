@@ -57,8 +57,9 @@ run() {   # env assignments... ; prints the script's exit status
   echo $?
 }
 genv() { sed -n "s/^$1=//p" "$tmp/genv" | tail -n 1; }   # the last value written to GITHUB_ENV
-count() { [ -f "$2" ] || { echo 0; return; }; grep -c -- "$1" "$2" || true; }
 exists() { [ -e "$1" ] && echo yes || echo no; }
+count() { [ -f "$2" ] || { echo 0; return; }; grep -c -- "$1" "$2" || true; }
+
 S=http://192.168.51.250:8791
 PUSH=(GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main)
 OIDCENV=(OIDC=1 TOKEN=ok ACTIONS_ID_TOKEN_REQUEST_URL="https://pipelines.example/idtoken?api-version=2.0" ACTIONS_ID_TOKEN_REQUEST_TOKEN=reqtok.A-1)
@@ -67,10 +68,25 @@ echo "caller mistakes"
 check "an unknown verb fails" "$(run VERB=keep)" 2
 check "no verb fails" "$(run VERB=)" 2
 
-echo "an FFBox runner"
-check "exits 0" "$(run FFGHR_GIT_MIRROR=git://m/x.git SERVER=$S FF_COMPILE_CACHE_DIR="$tmp/c" HEALTH=1)" 0
-check "says so" "$(count 'host.s workspace cache' "$tmp/log")" 1
-check "touches nothing" "$(cat "$tmp/genv" "$tmp/scc.log" "$tmp/curl.log" 2>/dev/null | wc -l | tr -d ' ')" 0
+echo "route local: an FFBox runner, by its mirror variable or a localhost address"
+check "exits 0" "$(run FFGHR_GIT_MIRROR=git://m/x.git FF_COMPILE_CACHE_DIR="$tmp/c" HEALTH=1)" 0
+check "says it uses the host's folder cache" "$(count "host's folder cache" "$tmp/log")" 1
+check "and that the workspace entry holds the warm target" "$(count 'warm target directory' "$tmp/log")" 1
+check "touches nothing: no env, no sccache, no curl" "$(cat "$tmp/genv" "$tmp/scc.log" "$tmp/curl.log" 2>/dev/null | wc -l | tr -d ' ')" 0
+check "the local folder is not made" "$(exists "$tmp/c")" no
+for a in http://127.0.0.1:8791 http://localhost:8791 'http://[::1]:8791' https://localhost; do
+  check "$a (the input): exits 0" "$(run SERVER="$a" FF_COMPILE_CACHE_DIR="$tmp/c" HEALTH=1 "${OIDCENV[@]}" "${PUSH[@]}")" 0
+  check "  nothing touched" "$(cat "$tmp/genv" "$tmp/scc.log" "$tmp/curl.log" 2>/dev/null | wc -l | tr -d ' ')" 0
+  check "  says so" "$(count "host's folder cache" "$tmp/log")" 1
+done
+run FF_COMPILE_CACHE_URL=http://127.0.0.1:8791 FF_COMPILE_CACHE_DIR="$tmp/c" HEALTH=1 >/dev/null
+check "a localhost FF_COMPILE_CACHE_URL (no input): the same, no probe" "$(exists "$tmp/curl.log") $(exists "$tmp/scc.log")" "no no"
+run SERVER=$S FFGHR_GIT_MIRROR=git://m/x.git FF_COMPILE_CACHE_DIR="$tmp/c" HEALTH=1 >/dev/null
+check "a network address on a mirror runner: the address picks the route (lan), it is probed" "$(cat "$tmp/curl.log")" "-fs --connect-timeout 1 --max-time 2 $S/v1/health"
+run SERVER=http://127.0.0.1.evil.com FF_COMPILE_CACHE_DIR="$tmp/c" HEALTH=1 >/dev/null
+check "a look-alike (127.0.0.1.evil.com) is a network address: probed, not local" "$(cat "$tmp/curl.log")" "-fs --connect-timeout 1 --max-time 2 http://127.0.0.1.evil.com/v1/health"
+run 'SERVER=http://127.0.0.1@evil' FF_COMPILE_CACHE_DIR="$tmp/c" HEALTH=1 >/dev/null
+check "http://127.0.0.1@evil is refused: no probe, local disk only" "$(exists "$tmp/curl.log") $(genv SCCACHE_DIR)" "no $tmp/c"
 
 echo "no sccache"
 check "exits 0" "$(run PATH="$tmp/binc:/usr/bin:/bin" FF_COMPILE_CACHE_DIR="$tmp/c")" 0
@@ -91,7 +107,7 @@ check "exits 0" "$(run SERVER=$S FF_COMPILE_CACHE_DIR="$tmp/c")" 0
 check "says it carries on" "$(count 'not reachable' "$tmp/log")" 1
 check "one curl, the probe, 1 s to connect, 2 s in all, no retry" "$(cat "$tmp/curl.log")" \
   "-fs --connect-timeout 1 --max-time 2 $S/v1/health"
-check "local only" "$(genv SCCACHE_MULTILEVEL_CHAIN)" disk
+check "local only: no multi-level settings (a one-entry chain is the plain setting)" "$(count MULTILEVEL "$tmp/genv")" 0
 check "the local folder exists" "$([ -d "$tmp/c" ] && echo yes)" yes
 check "the summary: no shared cache" "$(grep '^rust-cache: sccache is on' "$tmp/log")" "rust-cache: sccache is on: local $tmp/c (READ_ONLY), shared none"
 check "read-only on a pull request" "$(genv SCCACHE_LOCAL_RW_MODE)" READ_ONLY
@@ -113,12 +129,12 @@ check "a bad local-gb: 10G, warned" "$(genv SCCACHE_CACHE_SIZE) $(count '^::warn
 echo "push to the default branch, token granted"
 check "exits 0" "$(run "${PUSH[@]}" SERVER=$S/ HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" "${OIDCENV[@]}")" 0
 check "both levels" "$(genv SCCACHE_MULTILEVEL_CHAIN)" disk,webdav
+check "remote write errors ignored, as both levels are on" "$(genv SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY)" ignore
 check "local read-write" "$(genv SCCACHE_LOCAL_RW_MODE)" READ_WRITE
 check "remote read-write" "$(genv SCCACHE_WEBDAV_RW_MODE)" READ_WRITE
-check "endpoint is the server's /cache/ (trailing slash of the input dropped)" "$(genv SCCACHE_WEBDAV_ENDPOINT)" "$S/cache/"
+check "endpoint is the server's /cache, no trailing slash (the input's is dropped too)" "$(genv SCCACHE_WEBDAV_ENDPOINT)" "$S/cache"
 check "keys prefixed by owner_repo" "$(genv SCCACHE_WEBDAV_KEY_PREFIX)" Final-Factory_ffu
 check "no directory creation" "$(genv SCCACHE_WEBDAV_DISABLE_CREATE_DIR)" true
-check "remote write errors ignored" "$(genv SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY)" ignore
 check "the token is exported to later steps" "$(genv SCCACHE_WEBDAV_TOKEN)" wtok-SECRET_123
 check "and to the sccache server" "$(grep -c '^SCCACHE_WEBDAV_TOKEN=wtok-SECRET_123$' "$tmp/scc.env")" 1
 check "the token is masked" "$(count '^::add-mask::wtok-SECRET_123$' "$tmp/log")" 1
@@ -139,7 +155,7 @@ check "says so" "$(count 'did not grant a write token' "$tmp/log")" 1
 check "the local disk is still read-write" "$(genv SCCACHE_LOCAL_RW_MODE)" READ_WRITE
 check "the OIDC request failing: read-only as well" "$(run "${PUSH[@]}" SERVER=$S HEALTH=1 "${OIDCENV[@]}" OIDC=0 >/dev/null; genv SCCACHE_WEBDAV_RW_MODE)" READ_ONLY
 check "a token with a line break in it is refused" "$(run "${PUSH[@]}" SERVER=$S HEALTH=1 "${OIDCENV[@]}" TOKEN=evil >/dev/null; count WEBDAV_TOKEN "$tmp/genv")" 0
-check "remote only: the chain is webdav" "$(genv SCCACHE_MULTILEVEL_CHAIN)" webdav
+check "remote only: no multi-level settings" "$(count MULTILEVEL "$tmp/genv")" 0
 check "remote only: no local settings" "$(count SCCACHE_DIR "$tmp/genv")" 0
 
 echo "push to the default branch, the job has no id-token permission"
@@ -164,12 +180,12 @@ check "the default branch is the repository's, not 'main'" "$(genv SCCACHE_WEBDA
 
 echo "the server input and the runner's address"
 run SERVER=http://in:1 FF_COMPILE_CACHE_URL=http://env:2 HEALTH=1 >/dev/null
-check "the input beats FF_COMPILE_CACHE_URL" "$(genv SCCACHE_WEBDAV_ENDPOINT)" http://in:1/cache/
+check "the input beats FF_COMPILE_CACHE_URL" "$(genv SCCACHE_WEBDAV_ENDPOINT)" http://in:1/cache
 check "and is the one probed" "$(cat "$tmp/curl.log")" "-fs --connect-timeout 1 --max-time 2 http://in:1/v1/health"
 run FF_COMPILE_CACHE_URL=http://env:2 HEALTH=1 >/dev/null
-check "no input: FF_COMPILE_CACHE_URL" "$(genv SCCACHE_WEBDAV_ENDPOINT)" http://env:2/cache/
+check "no input: FF_COMPILE_CACHE_URL" "$(genv SCCACHE_WEBDAV_ENDPOINT)" http://env:2/cache
 run SERVER= FF_COMPILE_CACHE_URL=http://env:2 HEALTH=1 >/dev/null
-check "a set but empty input: FF_COMPILE_CACHE_URL" "$(genv SCCACHE_WEBDAV_ENDPOINT)" http://env:2/cache/
+check "a set but empty input: FF_COMPILE_CACHE_URL" "$(genv SCCACHE_WEBDAV_ENDPOINT)" http://env:2/cache
 run SERVER='ftp://x; touch pwned' HEALTH=1 >/dev/null
 check "not an http address: warned, nothing probed" "$(count '^::warning::.*not an http' "$tmp/log") $(count . "$tmp/curl.log")" "1 0"
 

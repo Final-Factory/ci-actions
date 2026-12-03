@@ -21,6 +21,7 @@ jobs:
       - run: scripts/check-pins.sh
       - run: scripts/test-ffbox-mirror.sh
       - run: scripts/test-ffbox-workspace.sh
+      - run: scripts/test-cache-route.sh
       - run: scripts/test-rust-cache.sh
       - run: shellcheck scripts/*.sh
 

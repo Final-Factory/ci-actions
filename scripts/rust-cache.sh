@@ -8,13 +8,16 @@
 # so nothing here names one: the `server` input, else the runner's FF_COMPILE_CACHE_URL (set per
 # machine by FF Factory's installer). A second cache on another network is a change to that config.
 #
+# The route is picked by the cache address (cache-route.sh): `local` (a localhost address, or none on an
+# FFBox runner, which is given a localhost one) is the host's folder cache, `lan` a cache server across the
+# network, `none` no address.
 # start:
-#   - An FFBox runner (FFGHR_GIT_MIRROR, set only by the FFBox host) does nothing: its jobs use the host's
-#     workspace cache, a local disk, and must not get slower.
+#   - local: an FFBox job. Its workspace entry from the host's folder cache already holds the warm target
+#     directory, so this says so and does nothing more: no probe, no HTTP, no sccache.
 #   - sccache is FF_SCCACHE (the installer's copy), else the one on PATH; none: nothing.
-#   - The server is probed once with one short curl (1 s to connect, 2 s in all, no retry): an address
+#   - lan: the server is probed once with one short curl (1 s to connect, 2 s in all, no retry): an address
 #     that is not on this network costs a job at most two seconds, then the job carries on with the local
-#     cache alone, or with none.
+#     cache alone, or with none. none: the local cache alone, or nothing.
 #   - Writing is a push to the repository's default branch, and only then. On the server that is proven
 #     with the job's GitHub OIDC token (audience ffcompilecache), exchanged at $server/v1/token for a
 #     short-lived write token, which is masked before anything can print it and handed to sccache only in
@@ -23,13 +26,17 @@
 #   - Everything is exported to the job's later steps through GITHUB_ENV, and to the sccache server
 #     started here, which is checked; a server that will not start clears RUSTC_WRAPPER so cargo is not
 #     left calling a wrapper that fails every compile.
+#   - SCCACHE_MULTILEVEL_* is set only when both the disk and the server are on: sccache 0.20.1 takes a
+#     one-entry chain, but it behaves as the plain setting, which honours the read-only modes too.
+#   - The WebDAV endpoint is $server/cache with no trailing slash: sccache joins it to the key prefix with
+#     a slash of its own, and a trailing one makes every request path /cache//<prefix>/...
 # stop: print the hits, misses and errors and stop the server. Run it with `if: always()`.
 #
-# Env (from action.yml): VERB (start|stop), SERVER, LOCAL_DIR, LOCAL_GB, BASEDIRS (extra sccache base
+# Env (from action.yml): VERB (start|stop), SERVER (the cache address), LOCAL_DIR, LOCAL_GB, BASEDIRS (extra sccache base
 # directories, one per line), DEFAULT_BRANCH (the repository's). From the runner: GITHUB_EVENT_NAME,
 # GITHUB_REF, GITHUB_REPOSITORY, GITHUB_WORKSPACE, GITHUB_ENV, CARGO_HOME, RUNNER_OS, RUNNER_NAME,
 # RUNNER_TEMP, ACTIONS_ID_TOKEN_REQUEST_URL and ACTIONS_ID_TOKEN_REQUEST_TOKEN (present only when the job
-# has `id-token: write`), FFGHR_GIT_MIRROR. From the machine: FF_COMPILE_CACHE_URL, FF_COMPILE_CACHE_DIR,
+# has `id-token: write`), FFGHR_GIT_MIRROR (an FFBox runner without an address is route local). From the machine: FF_COMPILE_CACHE_URL, FF_COMPILE_CACHE_DIR,
 # FF_COMPILE_CACHE_GB, FF_SCCACHE.
 #
 # Never fails a job for a cache. Only a caller's mistake (an unknown verb) exits non-zero.
@@ -61,8 +68,14 @@ if [ "$VERB" = stop ]; then
   exit 0
 fi
 
-if [ -n "${FFGHR_GIT_MIRROR:-}" ]; then
-  say "an FFBox runner: its jobs use the host's workspace cache; no compile cache to set up"; exit 0
+d=${BASH_SOURCE[0]}; case "$d" in */*) d=${d%/*} ;; *) d=. ;; esac
+# shellcheck source=/dev/null
+. "$d/cache-route.sh"
+addr=${SERVER:-${FF_COMPILE_CACHE_URL:-}}
+ff_cache_route "$addr"
+if [ "$FF_CACHE_ROUTE" = local ]; then
+  say "this job uses the host's folder cache (its workspace entry already holds the warm target directory); no compile cache to set up"
+  exit 0
 fi
 if [ -z "$scc" ]; then
   say "no sccache here (FF_SCCACHE, or on PATH); building without a compile cache"; exit 0
@@ -86,22 +99,23 @@ if [ "${GITHUB_EVENT_NAME:-}" = push ] && [ -n "${DEFAULT_BRANCH:-}" ] \
 fi
 
 # The remote cache: one probe, no retry.
-server=${SERVER:-${FF_COMPILE_CACHE_URL:-}}
-while [ "${server%/}" != "$server" ]; do server=${server%/}; done
+server=
+if [ "$FF_CACHE_ROUTE" = lan ]; then
+  server=$addr
+  while [ "${server%/}" != "$server" ]; do server=${server%/}; done
+elif [ -n "$addr" ]; then
+  warn "the compile cache address is not an http(s) address this action can use; not using it"
+fi
 remote=0 wtoken=
 if [ -n "$server" ]; then
-  case "$server" in
-    http://*|https://*)
-      prefix=${GITHUB_REPOSITORY:-}; prefix=${prefix//\//_}
-      if [ -z "$prefix" ]; then
-        warn "no GITHUB_REPOSITORY to key the shared cache by; not using it"
-      elif curl -fs --connect-timeout 1 --max-time 2 "$server/v1/health" >/dev/null 2>&1; then
-        remote=1
-      else
-        say "the compile cache server ($server) is not reachable from here; carrying on without it"
-      fi ;;
-    *) warn "the compile cache server '$server' is not an http(s) address; not using it" ;;
-  esac
+  prefix=${GITHUB_REPOSITORY:-}; prefix=${prefix//\//_}
+  if [ -z "$prefix" ]; then
+    warn "no GITHUB_REPOSITORY to key the shared cache by; not using it"
+  elif curl -fs --connect-timeout 1 --max-time 2 "$server/v1/health" >/dev/null 2>&1; then
+    remote=1
+  else
+    say "the compile cache server ($server) is not reachable from here; carrying on without it"
+  fi
 fi
 
 if [ "$remote" = 1 ] && [ "$write" = 1 ]; then
@@ -143,25 +157,24 @@ gb=${LOCAL_GB:-${FF_COMPILE_CACHE_GB:-10}}
 case "$gb" in ''|*[!0-9]*) warn "local-gb '$gb' is not a whole number; using 10"; gb=10 ;; esac
 
 mode=READ_ONLY; [ "$write" = 1 ] && mode=READ_WRITE
-chain=
 if [ -n "$ldir" ]; then
   setenv SCCACHE_DIR "$ldir"
   setenv SCCACHE_CACHE_SIZE "${gb}G"
   setenv SCCACHE_LOCAL_RW_MODE "$mode"
-  chain=disk
 fi
 rmode=READ_ONLY
 if [ "$remote" = 1 ]; then
   [ -n "$wtoken" ] && rmode=READ_WRITE
-  setenv SCCACHE_WEBDAV_ENDPOINT "$server/cache/"
+  setenv SCCACHE_WEBDAV_ENDPOINT "$server/cache"
   setenv SCCACHE_WEBDAV_KEY_PREFIX "$prefix"
   setenv SCCACHE_WEBDAV_RW_MODE "$rmode"
   [ -n "$wtoken" ] && setenv SCCACHE_WEBDAV_TOKEN "$wtoken"
   setenv SCCACHE_WEBDAV_DISABLE_CREATE_DIR true
-  chain=${chain:+$chain,}webdav
 fi
-setenv SCCACHE_MULTILEVEL_CHAIN "$chain"
-setenv SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY ignore
+if [ -n "$ldir" ] && [ "$remote" = 1 ]; then
+  setenv SCCACHE_MULTILEVEL_CHAIN disk,webdav
+  setenv SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY ignore
+fi
 
 # Paths under these count as relative, so the same crate at another workspace path is the same key.
 sep=:; [ "${RUNNER_OS:-}" = Windows ] && sep=';'

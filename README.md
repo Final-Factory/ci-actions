@@ -24,8 +24,8 @@ jobs:
 | `setup` (`node`, `gitleaks`, `shellcheck`) | checks the image has each at the version asked for; a missing one fails, naming the line of ffbox `scripts/Dockerfile` to bump | uses what the runner has at that version, installs the rest: `actions/setup-node`, gitleaks from its release (checked against the release's checksums file), shellcheck from apt or brew |
 | `playwright` (`browsers`, `working-directory`, `with-deps`) | checks the baked browsers are for this `@playwright/test`; a mismatch fails, naming the line to bump | `npx playwright install [--with-deps] <browsers>` |
 | `upload` (`name`, `path`, `retention-days`) | `ffbox-handoff`: hands the zip and the job's own credential to the host, which uploads it | `actions/upload-artifact` |
-| `workspace` (`verb`, `scope`, `branch`, `fallback`, `target`, `exclude`) | `restore` (before `checkout`, which keeps `clean: false`): unpacks the newest cache entry the host mounted for this pool, trying the job's branch, its pull request's base, then `fallback`; `save` (at the end): offers the workspace as `<branch>@<scope>.tar`, which the host keeps only from the repository's own `rebuild-caches.yml` on its default branch. The work and the branch key are the image's `/opt/ffghr/ffghr-workspace.sh`, one script for every repository (`scripts/ffbox-workspace.sh`) | nothing (a cold job) |
-| `rust-cache` (`verb`, `server`, `local-dir`, `local-gb`, `basedirs`) | nothing: FFBox jobs use the host's workspace cache, a local disk | `start`: sccache in front of rustc, with a local disk cache and the shared compile cache server when the machine can reach it; `stop`: prints its hits and misses. See below |
+| `workspace` (`verb`, `scope`, `branch`, `fallback`, `target`, `exclude`, `server`) | `restore` (before `checkout`, which keeps `clean: false`): unpacks the newest cache entry the host mounted for this pool, trying the job's branch, its pull request's base, then `fallback`; `save` (at the end): offers the workspace as `<branch>@<scope>.tar`, which the host keeps only from the repository's own `rebuild-caches.yml` on its default branch. The work and the branch key are the image's `/opt/ffghr/ffghr-workspace.sh`, one script for every repository (`scripts/ffbox-workspace.sh`). Only on the host's folder route (see "Which cache a job uses"); a network cache address makes it do nothing | nothing (a cold job) |
+| `rust-cache` (`verb`, `server`, `local-dir`, `local-gb`, `basedirs`) | nothing: FFBox jobs use the host's folder cache, whose workspace entry already holds the warm target directory | `start`: sccache in front of rustc, with a local disk cache and the shared compile cache server when the machine can reach it; `stop`: prints its hits and misses. See below |
 
 **A pull request merged before its jobs start.** GitHub deletes the test merge (`refs/pull/N/merge`) once a pull request
 is merged or closed, so on FFBox a job still queued cannot fetch it. `checkout` then tests the pull request's head commit
@@ -68,11 +68,28 @@ unknown `verb` does.
 | `local-gb` | The local cache's size limit in GB. Empty: `FF_COMPILE_CACHE_GB`, else 10 |
 | `basedirs` | More folders to treat as the root of a path, one per line. The workspace, `CARGO_HOME` and the runner's temp folder are always in, so the same crate at another path is the same cache key |
 
+### Which cache a job uses
+
+The cache address picks the route, the same way for `rust-cache` and `workspace` (`scripts/cache-route.sh`, tested by
+`scripts/test-cache-route.sh`). The address is the `server` input, else the runner's `FF_COMPILE_CACHE_URL`.
+
+| Route | The address | What it means |
+|---|---|---|
+| `local` | `localhost`, `127.a.b.c` or `[::1]`, any port, either scheme. **FFBox passes its runners a localhost address.** Also no address at all while `FFGHR_GIT_MIRROR` is set, so an FFBox runner not yet given one keeps today's behaviour | The cache is a folder on this machine: the host's. `workspace` restores and saves as it always has (a direct folder lookup and copy, no HTTP). `rust-cache` prints that the job uses the host's folder cache, whose workspace entry already holds the warm target directory, and does nothing more: no probe, no HTTP |
+| `lan` | any other `http(s)` address | A cache server across the network. `rust-cache` probes it, then uses it over WebDAV. `workspace` does nothing: whole workspaces are not served over the LAN |
+| `none` | no address (and no `FFGHR_GIT_MIRROR`), or one this refuses | `rust-cache` uses the local disk alone, or nothing. `workspace` does nothing |
+
+An address is refused (`none`) rather than guessed at when it is not `http(s)`, has a space, control character or `\` in
+it, a `user@` part, a port that is not digits, or a host with anything but letters, digits, `.` and `-`: parsers disagree
+about where the host starts in `http://127.0.0.1@evil`, so it is never taken for the local machine. Look-alikes such as
+`127.0.0.1.evil.com` and `localhost.example` are network hosts (`lan`), never `local`. A machine that runs a cache server on
+its own loopback is `local` too, so `rust-cache` does nothing there: point it at the machine's network address instead.
+
 `FF_SCCACHE` (also from the installer) is the sccache to run, else the one on `PATH`; with neither, `start` does nothing.
 
-- **FFBox runners do nothing.** They are recognised by `FFGHR_GIT_MIRROR`, and keep using the host's workspace cache
-  (`workspace`), a local disk, so they get no slower.
-- **A machine off the cache's network builds as it always did.** `start` probes `$server/v1/health` once (curl, 1 second to
+- **FFBox runners do nothing.** Their address is a localhost one (route `local`), so they keep using the host's folder
+  cache through `workspace`, and get no slower.
+- **A machine off the cache's network builds as it always did.** On the `lan` route `start` probes `$server/v1/health` once (curl, 1 second to
   connect, 2 in all, no retry); an unreachable address costs the job about a second, then it carries on with the local
   cache alone, or none.
 - **Only a push to the repository's default branch writes.** Everything else, pull requests included, only reads. The
@@ -83,12 +100,13 @@ unknown `verb` does.
 - **Keys never cross repositories.** `SCCACHE_WEBDAV_KEY_PREFIX` is `<owner>_<repo>` of the job's repository.
 
 `start` sets, for the later steps and for the sccache server it starts: `RUSTC_WRAPPER`, `SCCACHE_DIR`,
-`SCCACHE_CACHE_SIZE`, `SCCACHE_LOCAL_RW_MODE`, `SCCACHE_MULTILEVEL_CHAIN` (`disk,webdav`, or the one there is),
-`SCCACHE_WEBDAV_ENDPOINT` (`$server/cache/`), `SCCACHE_WEBDAV_KEY_PREFIX`, `SCCACHE_WEBDAV_RW_MODE`,
+`SCCACHE_CACHE_SIZE`, `SCCACHE_LOCAL_RW_MODE`, `SCCACHE_WEBDAV_ENDPOINT` (`$server/cache`, no trailing slash), `SCCACHE_WEBDAV_KEY_PREFIX`, `SCCACHE_WEBDAV_RW_MODE`,
 `SCCACHE_WEBDAV_TOKEN` (a writing job only), `SCCACHE_WEBDAV_DISABLE_CREATE_DIR`,
-`SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=ignore`, `SCCACHE_BASEDIRS` (separated by `;` on Windows, `:` elsewhere),
+`SCCACHE_BASEDIRS` (separated by `;` on Windows, `:` elsewhere),
 `SCCACHE_SERVER_PORT` (4300 plus a hash of the runner's name modulo 500, so runners on one machine do not share a
-server), `SCCACHE_IDLE_TIMEOUT=0` and `SCCACHE_ERROR_LOG`. If the sccache server will not start, `RUSTC_WRAPPER` is cleared
+server), `SCCACHE_IDLE_TIMEOUT=0` and `SCCACHE_ERROR_LOG`. When both the disk and the server are on, also
+`SCCACHE_MULTILEVEL_CHAIN=disk,webdav` and `SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=ignore`; with one level they are left unset
+(sccache 0.20.1 takes a one-entry chain, but it behaves as the plain setting, and the plain read-only modes work). If the sccache server will not start, `RUSTC_WRAPPER` is cleared
 so cargo runs `rustc` itself. `scripts/rust-cache.sh` is the implementation; `scripts/test-rust-cache.sh` tests it offline
 against a fake sccache and curl.
 

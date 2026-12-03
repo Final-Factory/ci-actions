@@ -1,16 +1,17 @@
 name: Rust compile cache (portable)
 description: >
-  Put sccache in front of rustc for the job: a local disk cache and, when the machine is on a network
-  that has one, the shared compile cache server. Everyone reads; only a push to the repository's
-  default branch writes. An FFBox runner uses the host's workspace cache instead and does nothing here,
-  and a machine with neither a cache folder nor a reachable server builds as it always did. Never fails
-  a job for a cache.
+  Put sccache in front of rustc for the job: a local disk cache and, when the address names one on the
+  network, the shared compile cache server. The route is picked by the cache address: a localhost one
+  (FFBox runners are given one) is the host's folder cache, whose workspace entry already holds the warm
+  target directory, so this does nothing there; a network address is the shared server; none is the local
+  disk alone. Everyone reads; only a push to the default branch writes. A machine with neither a cache
+  folder nor a reachable server builds as it always did. Never fails a job for a cache.
 inputs:
   verb:
     description: "start (before the first cargo step) or stop (at the end, `if: always()`): print the cache's hits and misses and stop sccache."
     required: true
   server:
-    description: "The compile cache server, http://host:port. Empty: the runner's FF_COMPILE_CACHE_URL, set per machine by FF Factory's installer; neither: no remote cache."
+    description: "The cache address, http://host:port. Empty: the runner's FF_COMPILE_CACHE_URL, set per machine by FF Factory's installer; neither: no shared cache. A localhost address (or none on an FFBox runner) means the host's folder cache: nothing to do here."
     default: ''
   local-dir:
     description: "start: the local cache folder. Empty: the runner's FF_COMPILE_CACHE_DIR; neither: no local cache."
