@@ -102,7 +102,8 @@
 # FF_COMPILE_CACHE_DIR, FF_COMPILE_CACHE_GB, FF_SCCACHE, FF_SCCACHE_PORT (the daemon's unique port for this
 # runner's sccache server; else a hash of the runner's name), from the environment or, for those it does not
 # have, from `<dirname RUNNER_TEMP>/.ff-compile-cache.env` (machine-config.sh). From the start step, for stop: FF_RUST_CACHE_ON,
-# FF_RUST_CACHE_UPLOAD, FF_RUST_CACHE_SERVER, FF_RUST_CACHE_COPY_TO, FF_RUST_CACHE_GB, and the SCCACHE_* it set.
+# FF_RUST_CACHE_UPLOAD, FF_RUST_CACHE_SERVER, FF_RUST_CACHE_COPY_TO, FF_RUST_CACHE_GB, FF_RUST_CACHE_SCC (the sccache it
+# started, which stop runs first), and the SCCACHE_* it set.
 #
 # Never fails a job for a cache. Only a caller's mistake (an unknown verb) exits non-zero.
 # Plain bash and POSIX tools, so it runs in Git Bash on Windows as well as on macOS and Linux.
@@ -173,6 +174,12 @@ if [ -n "${FF_SCCACHE:-}" ]; then
   if [ -x "$FF_SCCACHE" ]; then scc=$FF_SCCACHE; else warn "FF_SCCACHE ($FF_SCCACHE) is not executable"; fi
 fi
 [ -n "$scc" ] || scc=$(command -v sccache 2>/dev/null) || scc=
+# stop: the sccache the start step ran (FF_RUST_CACHE_SCC, which it put in GITHUB_ENV) comes first, so stop never
+# depends on reading the machine config a second time. w7864: on LothDesktop a stop step found no sccache though
+# its start had one (run 47312614026), and the job's entries never reached the machine's folder.
+if [ "$VERB" = stop ] && [ -n "${FF_RUST_CACHE_SCC:-}" ]; then
+  if [ -x "$FF_RUST_CACHE_SCC" ]; then scc=$FF_RUST_CACHE_SCC; else warn "FF_RUST_CACHE_SCC ($FF_RUST_CACHE_SCC) is not executable"; fi
+fi
 
 # ---- stop ----------------------------------------------------------------------------------------
 
@@ -436,8 +443,12 @@ breaker_loop() {
 if [ "$VERB" = stop ]; then
   # FF_RUST_CACHE_ON is the start step's record that it started this job's server; without it there is
   # nothing of ours to stop, and a server on the port belongs to someone else.
-  if [ "${FF_RUST_CACHE_ON:-}" != 1 ] || [ -z "$scc" ]; then
+  if [ "${FF_RUST_CACHE_ON:-}" != 1 ]; then
     say "no compile cache was started; nothing to stop"; exit 0
+  fi
+  if [ -z "$scc" ]; then
+    warn "the start step started sccache, but this step finds none (FF_RUST_CACHE_SCC '${FF_RUST_CACHE_SCC:-}', FF_SCCACHE '${FF_SCCACHE:-}', none on PATH): its server is left to its idle timeout and nothing is copied or uploaded"
+    exit 0
   fi
   bp=; [ -s "$brk_pid" ] && read -r bp < "$brk_pid"
   case "$bp" in ''|*[!0-9]*) ;; *) kill "$bp" 2>/dev/null ;; esac
@@ -638,6 +649,7 @@ setenv RUSTC_WRAPPER "$wrapper"
 # is killed at its time limit), while --show-stats would exit 0 with zero counts either way.
 if run_limited "$startsecs" "$scc" --start-server >/dev/null 2>&1; then
   printf 'FF_RUST_CACHE_ON=1\n' >> "$genv"
+  putenv FF_RUST_CACHE_SCC "$scc"
   if [ "$upload" = 1 ]; then
     putenv FF_RUST_CACHE_SERVER "$server" && putenv FF_RUST_CACHE_UPLOAD 1
   fi
