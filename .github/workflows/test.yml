@@ -26,8 +26,8 @@ jobs:
       - run: shellcheck scripts/*.sh
 
   rust-cache-suite:
-    # rust-cache.sh runs in Git Bash on Windows hosts too, and its Windows-only paths (cygpath, taskkill) are
-    # only exercised there. ubuntu runs the suite in the pins job above.
+    # rust-cache.sh runs in Git Bash on Windows hosts too. On windows-latest the suite also checks it against
+    # Git Bash's own cygpath and /proc winpid; elsewhere fakes stand in. ubuntu runs the suite in the pins job above.
     name: The rust-cache suite on ${{ matrix.os }}
     strategy:
       fail-fast: false

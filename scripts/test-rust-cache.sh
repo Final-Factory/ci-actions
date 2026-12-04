@@ -517,7 +517,7 @@ s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(5)
 print(s.getsockname()[1], flush=True); time.sleep(120)' > "$tmp/lport" &
   lpid=$!
   for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$tmp/lport" ] && break; sleep 0.3; done
-  lp=$(head -n 1 "$tmp/lport")
+  lp=$(head -n 1 "$tmp/lport" | tr -d '\r')
   check "exits 0" "$(run FF_COMPILE_CACHE_DIR="$tmp/c" FF_SCCACHE_PORT="$lp")" 0
   check "the cache is off for this job: RUSTC_WRAPPER is cleared, and no FF_RUST_CACHE_ON" "$(tail -n 1 "$tmp/genv") $(count FF_RUST_CACHE_ON "$tmp/genv")" "RUSTC_WRAPPER= 0"
   check "one line says so" "$(count 'already in use by a server this job did not start' "$tmp/log")" 1
@@ -527,7 +527,9 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' > "$tmp/lport" &
   kill "$lpid" 2>/dev/null; wait "$lpid" 2>/dev/null; lpid=
   check "the same port, free now: the server is started" "$(run FF_COMPILE_CACHE_DIR="$tmp/c" FF_SCCACHE_PORT="$lp" >/dev/null; genv FF_RUST_CACHE_ON)" 1
 else
-  echo "  skip a port that something else holds: no python"
+  # In CI each runner has one: a skip there would hide the checks.
+  if [ "${GITHUB_ACTIONS:-}" = true ]; then check "a Python that runs, on a CI runner" no yes
+  else echo "  skip a port that something else holds: no python"; fi
 fi
 
 echo "an sccache server that will not start"
@@ -564,10 +566,21 @@ check "  the job carries on without a cache" "$(tail -n 1 "$tmp/genv")" "RUSTC_W
 # A /proc of our own where MSYS kept no winpid: on a real Windows host /proc has the real one.
 run PATH="$tmp/binw:$tmp/bin:/usr/bin:/bin" RUST_CACHE_PROC="$tmp/noproc" SCC_NO_WINPID=1 FF_COMPILE_CACHE_DIR="$tmp/c" RUST_CACHE_START_SECS=1 RUST_CACHE_CALL_SECS=1 SCC_HANG=--start-server >/dev/null
 check "no winpid file: no taskkill, nothing fails" "$(exists "$tmp/taskkill.log") $(tail -n 1 "$tmp/genv")" "no RUSTC_WRAPPER="
-# A uname that says Linux: the real one says MINGW under Git Bash.
-run PATH="$tmp/binl:$tmp/bin:/usr/bin:/bin" RUST_CACHE_PROC="$tmp/proc" FF_COMPILE_CACHE_DIR="$tmp/c" RUST_CACHE_START_SECS=1 RUST_CACHE_CALL_SECS=1 SCC_HANG=--start-server >/dev/null
+# Where the real uname says MINGW (Git Bash), one that says Linux; elsewhere the real one.
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) wl=$tmp/binl: ;; *) wl= ;; esac
+run PATH="$wl$tmp/bin:/usr/bin:/bin" RUST_CACHE_PROC="$tmp/proc" FF_COMPILE_CACHE_DIR="$tmp/c" RUST_CACHE_START_SECS=1 RUST_CACHE_CALL_SECS=1 SCC_HANG=--start-server >/dev/null
 check "not on a Windows host: taskkill is never called" "$(exists "$tmp/taskkill.log")" no
 rm -rf "$tmp/proc"
+
+# On a Windows host, the real thing: Git Bash's own cygpath and the winpid its /proc keeps (taskkill is still the fake).
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    echo "this Windows host's own cygpath and /proc"
+    run RUNNER_OS=Windows FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null
+    check "SCCACHE_DIR is what the real cygpath -m makes of it" "$(genv SCCACHE_DIR)" "$(cygpath -m "$tmp/c")"
+    run FF_COMPILE_CACHE_DIR="$tmp/c" RUST_CACHE_START_SECS=1 RUST_CACHE_CALL_SECS=1 SCC_HANG=--start-server >/dev/null
+    check "a hung sccache: taskkill on the winpid the real /proc kept" "$(head -n 1 "$tmp/taskkill.log" 2>/dev/null | sed 's/[0-9][0-9]*$/N/')" "//F //T //PID N" ;;
+esac
 
 echo "the breaker: a shared cache server that stops answering during the job"
 brkpid() { cat "$tmp/rt/sccache-breaker.pid" 2>/dev/null; }
@@ -730,7 +743,7 @@ mkdir -p "$tmp/win/ffw/_work"
 printf 'FF_COMPILE_CACHE_DIR=%s\nFF_SCCACHE=%s\nFF_SCCACHE_PORT=4413\n' "$tmp/c" "$tmp/mine" > "$tmp/win/ffw/_work/.ff-compile-cache.env"
 check "with cygpath: converted with -u, the file next to _temp is read" "$(run PATH="$tmp/bincygu:$tmp/binc:/usr/bin:/bin" RUNNER_TEMP='V:\ffw\_work\_temp' >/dev/null; genv RUSTC_WRAPPER) $(genv SCCACHE_DIR) $(genv SCCACHE_SERVER_PORT)" "$tmp/mine $tmp/c 4413"
 check "  a trailing backslash too" "$(run PATH="$tmp/bincygu:$tmp/binc:/usr/bin:/bin" RUNNER_TEMP="V:\\ffw\\_work\\_temp\\" >/dev/null; genv RUSTC_WRAPPER)" "$tmp/mine"
-check "without cygpath: the backslashes become slashes and the same folder is read" "$(run PATH="$tmp/binc:/usr/bin:/bin" RUNNER_TEMP="$tmp/win\\ffw\\_work\\_temp" >/dev/null; genv RUSTC_WRAPPER) $(genv SCCACHE_SERVER_PORT)" "$tmp/mine 4413"
+check "without cygpath: the backslashes become slashes and the same folder is read" "$(run PATH="$tmp/binc:/usr/bin:/bin" RUST_CACHE_CYGPATH=no-such-cygpath RUNNER_TEMP="$tmp/win\\ffw\\_work\\_temp" >/dev/null; genv RUSTC_WRAPPER) $(genv SCCACHE_SERVER_PORT)" "$tmp/mine 4413"
 check "a forward-slash Windows path (V:/ffw/_work/_temp) with cygpath: converted, read" "$(run PATH="$tmp/bincygu:$tmp/binc:/usr/bin:/bin" RUNNER_TEMP='V:/ffw/_work/_temp' >/dev/null; genv RUSTC_WRAPPER)" "$tmp/mine"
 check "cygpath that fails: the path as it is, no file, silent" "$(printf '#!/usr/bin/env bash\nexit 1\n' > "$tmp/bincygu/cygpath.bad"; mkdir -p "$tmp/bincygf"; cp "$tmp/bincygu/cygpath.bad" "$tmp/bincygf/cygpath"; chmod +x "$tmp/bincygf/cygpath"; run PATH="$tmp/bincygf:$tmp/binc:/usr/bin:/bin" RUNNER_TEMP='V:\ffw\_work\_temp') $(count 'machine compile-cache' "$tmp/log")" "0 0"
 rm -rf "$tmp/win"
