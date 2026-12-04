@@ -210,12 +210,12 @@ check "one curl, the probe, 1 s to connect, 2 s in all, no retry" "$(cat "$tmp/c
   "-fs --connect-timeout 1 --max-time 2 $S/v1/health"
 check "local only: no multi-level settings (a one-entry chain is the plain setting)" "$(count MULTILEVEL "$tmp/genv")" 0
 check "the local folder exists" "$([ -d "$tmp/c" ] && echo yes)" yes
-check "the summary: no shared cache" "$(grep '^rust-cache: sccache is on' "$tmp/log")" "rust-cache: sccache is on: local $tmp/c (READ_ONLY), shared none"
-check "read-only on a pull request" "$(genv SCCACHE_LOCAL_RW_MODE)" READ_ONLY
+check "the summary: no shared cache" "$(grep '^rust-cache: sccache is on' "$tmp/log")" "rust-cache: sccache is on: local $tmp/c (READ_WRITE), shared none"
+check "a pull request writes the machine's folder (w8290)" "$(genv SCCACHE_LOCAL_RW_MODE)" READ_WRITE
 check "no remote settings" "$(count WEBDAV "$tmp/genv")" 0
 check "the server is started and its wrapper set" "$(genv RUSTC_WRAPPER)" "$tmp/bin/sccache"
 check "the server was started with the settings" "$(grep -c '^SCCACHE_DIR=' "$tmp/scc.env")" 1
-check "the machine's folder is read with a limit it never reaches: sccache trims to its limit at first read even read-only" "$(genv SCCACHE_CACHE_SIZE) $(senv SCCACHE_CACHE_SIZE)" "1000000G 1000000G"
+check "the machine's folder is written with the machine's cap (w8290)" "$(genv SCCACHE_CACHE_SIZE) $(senv SCCACHE_CACHE_SIZE)" "10G 10G"
 
 HEALTHLINE="-fs --connect-timeout 1 --max-time 2 $S/v1/health"
 CHECKLINE="-s -o /dev/null -w %{http_code} --connect-timeout 1 --max-time 3 $S/cache/Final-Factory_ffu/.sccache_check"
@@ -232,7 +232,7 @@ run "${PUSH[@]}" FF_COMPILE_CACHE_DIR="$tmp/c" FF_COMPILE_CACHE_GB=25 LOCAL_GB=3
 check "local-gb input beats FF_COMPILE_CACHE_GB" "$(genv SCCACHE_CACHE_SIZE)" 3G
 check "no server at all: the same folder of its own, copied to the machine's at stop" "$(genv SCCACHE_DIR) $(genv FF_RUST_CACHE_COPY_TO)" "$PRIV $tmp/c"
 run FF_COMPILE_CACHE_DIR="$tmp/c" LOCAL_GB=lots >/dev/null
-check "a bad local-gb: warned; a reader's limit is the same huge one" "$(genv SCCACHE_CACHE_SIZE) $(count '^::warning::' "$tmp/log")" "1000000G 1"
+check "a bad local-gb: warned; a pull request's limit is then 10G" "$(genv SCCACHE_CACHE_SIZE) $(count '^::warning::' "$tmp/log")" "10G 1"
 for bad in lots 0 00 -3 1.5 1000000; do
   run "${PUSH[@]}" FF_COMPILE_CACHE_DIR="$tmp/c" LOCAL_GB="$bad" FF_COMPILE_CACHE_GB="$bad" >/dev/null
   check "local-gb '$bad' (a write job): 10G, warned" "$(genv SCCACHE_CACHE_SIZE) $(genv FF_RUST_CACHE_GB) $(count '^::warning::' "$tmp/log")" "10G 10 1"
@@ -418,13 +418,13 @@ check "  under the limit: nothing more goes" "$(stoprun >/dev/null; grep -c 'evi
 
 echo "a job that did not write never uploads, copies or reads a folder a pull request cannot write"
 run SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" "${OIDCENV[@]}" >/dev/null
-check "a pull request reads the machine's folder, read-only" "$(genv SCCACHE_DIR) $(genv SCCACHE_LOCAL_RW_MODE) $(count COPY_TO "$tmp/genv") $(count FF_RUST_CACHE_UPLOAD "$tmp/genv")" "$tmp/c READ_ONLY 0 0"
-check "  with a limit it never reaches (sccache trims to its limit at first read, read-only too)" "$(genv SCCACHE_CACHE_SIZE) $(senv SCCACHE_CACHE_SIZE)" "1000000G 1000000G"
+check "a pull request reads and writes the machine's folder (w8290)" "$(genv SCCACHE_DIR) $(genv SCCACHE_LOCAL_RW_MODE) $(count COPY_TO "$tmp/genv") $(count FF_RUST_CACHE_UPLOAD "$tmp/genv")" "$tmp/c READ_WRITE 0 0"
+check "  with the machine's cap" "$(genv SCCACHE_CACHE_SIZE) $(senv SCCACHE_CACHE_SIZE)" "10G 10G"
 entry "$(key ad9 8)" "$tmp/c"
 check "a pull request's stop: exits 0" "$(stoprun "${OIDCENV[@]}")" 0
 check "  no OIDC, no HEAD, no PUT: curl never ran; nothing copied" "$(exists "$tmp/curl.log") $(count 'copy to' "$tmp/log")" "no 0"
 run GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/feature SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" "${OIDCENV[@]}" >/dev/null
-check "a push to another branch reads the machine's folder read-only too" "$(genv SCCACHE_DIR) $(genv SCCACHE_LOCAL_RW_MODE)" "$tmp/c READ_ONLY"
+check "a push to another branch writes the machine's folder too" "$(genv SCCACHE_DIR) $(genv SCCACHE_LOCAL_RW_MODE)" "$tmp/c READ_WRITE"
 stoprun "${OIDCENV[@]}" >/dev/null
 check "  its stop: curl never ran" "$(exists "$tmp/curl.log")" no
 
@@ -432,7 +432,7 @@ echo "never a token unless it is a push to main"
 run SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" "${OIDCENV[@]}" >/dev/null
 check "pull request: only the two probes" "$(count . "$tmp/curl.log") $(count 'v1/token' "$tmp/curl.log")" "2 0"
 check "pull request: remote read-only" "$(senv SCCACHE_WEBDAV_RW_MODE)" READ_ONLY
-check "pull request: local read-only" "$(genv SCCACHE_LOCAL_RW_MODE)" READ_ONLY
+check "pull request: local read-write (w8290)" "$(genv SCCACHE_LOCAL_RW_MODE)" READ_WRITE
 run GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/feature SERVER=$S HEALTH=1 "${OIDCENV[@]}" >/dev/null
 check "push to another branch: only the probes" "$(count . "$tmp/curl.log")" 2
 run GITHUB_EVENT_NAME=schedule GITHUB_REF=refs/heads/main SERVER=$S HEALTH=1 "${OIDCENV[@]}" >/dev/null
@@ -440,7 +440,7 @@ check "a schedule on main: only the probes" "$(count . "$tmp/curl.log")" 2
 run GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/master SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" "${OIDCENV[@]}" >/dev/null
 check "a push to master (a repository whose default branch it is): no token asked for" "$(count . "$tmp/curl.log")" 2
 check "  the remote is read-only" "$(grep -c '^SCCACHE_WEBDAV_RW_MODE=READ_ONLY$' "$tmp/scc.env")" 1
-check "  and so is the local disk, the machine's folder" "$(genv SCCACHE_LOCAL_RW_MODE) $(genv SCCACHE_DIR)" "READ_ONLY $tmp/c"
+check "  while the local disk, the machine's folder, is written (w8290)" "$(genv SCCACHE_LOCAL_RW_MODE) $(genv SCCACHE_DIR)" "READ_WRITE $tmp/c"
 run GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main DEFAULT_BRANCH=develop SERVER=$S HEALTH=1 "${OIDCENV[@]}" >/dev/null
 check "main is the one ref that writes, whatever the repository's default branch" "$(genv FF_RUST_CACHE_UPLOAD)" 1
 

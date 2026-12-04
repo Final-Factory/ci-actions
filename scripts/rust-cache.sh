@@ -2,7 +2,8 @@
 # rust-cache.sh -- the rust-cache action's one step: put sccache in front of rustc with a local disk
 # cache and, when the machine can reach one, the shared compile cache server (ffbox ffcompilecache).
 #
-# w7864. The decisions (lothsahn): only CI builds of merged main may write, everything else only reads;
+# w7864, w8290. The decisions (lothsahn): every build writes the machine's local cache folder ("Accept the risk,
+# let every build write to it", w8290); only CI builds of merged main write the shared cache server;
 # a worker that cannot reach the server "should just fall back to doing a build as they would when the
 # cache is not available"; the server's address is a parameter, "passed in via a config in the worker",
 # so nothing here names one: the `server` input, else the machine's FF_COMPILE_CACHE_URL (FF Factory's daemon
@@ -22,15 +23,14 @@
 # uploads it to the server, each PUT and the whole upload under a time limit.
 #
 # Nothing a pull request leaves in the machine folder is uploaded. Pull request code runs as the same user on
-# the same runner, so the machine's cache folder (FF_COMPILE_CACHE_DIR) is something a pull request can fill. A
-# write job therefore does not read it: its disk level is a fresh folder of its own under RUNNER_TEMP,
-# READ_WRITE, and `stop` uploads from that folder alone. (Processes of the same user can still tamper with that
-# folder, or with the sccache binary, during the job, as they can with the toolchain: this closes the shared
-# folder, not the machine.) Afterwards `stop` copies the folder's entries into the machine folder (a local copy,
-# existing entries kept, the folder then held to its size cap), so the next pull requests on a machine off the
-# cache's network still get local hits. Every other job reads the machine folder READ_ONLY, with a size cap so
-# large that sccache's eviction, which runs at the first read even in READ_ONLY, never removes anything: the
-# cap is enforced by that copy, not by the readers.
+# the same runner, and every job writes the machine's cache folder (FF_COMPILE_CACHE_DIR) directly, READ_WRITE,
+# with the machine's cap (local-gb): sccache trims the folder to that cap when it first reads it. The accepted
+# risk (lothsahn, w8290): a tampered build can plant an entry that later builds on the machine reuse. A job that
+# writes the shared server (a push to main) therefore does not read it: its disk level is a fresh
+# folder of its own under RUNNER_TEMP, READ_WRITE, and `stop` uploads from that folder alone. (Processes of the
+# same user can still tamper with that folder, or with the sccache binary, during the job, as they can with the
+# toolchain: this closes the shared server, not the machine.) Afterwards `stop` copies the folder's entries into
+# the machine folder (a local copy, existing entries kept, the folder then held to its size cap).
 #
 # start:
 #   - local: an FFBox job. Its workspace entry from the host's folder cache already holds the warm target
@@ -49,10 +49,10 @@
 #     after 2 failures in a row it writes a marker and restarts this job's sccache server, on the same port with
 #     the same disk level, without the WebDAV settings. Clients in flight fall back to compiling locally (an
 #     sccache server that goes away mid-build does not fail the build). stop reports it and uploads nothing.
-#   - Writing is a push to refs/heads/main, and only then, whatever a repository's default branch is. A write
-#     job that can reach the server and has an OIDC token available (`permissions: id-token: write`) will
-#     upload at stop. A write job that uploads, or that has a machine folder to copy into, uses the private
-#     folder described above.
+#   - Writing the shared server is a push to refs/heads/main, and only then, whatever a repository's default
+#     branch is. Such a job that can reach the server and has an OIDC token available (`permissions: id-token:
+#     write`) will upload at stop, from the private folder described above, which `stop` also copies into the
+#     machine's folder. Every other job reads and writes the machine's folder directly.
 #   - Everything is exported to the job's later steps through GITHUB_ENV, and to the sccache server started
 #     here. The server's start is checked by the exit status of `sccache --start-server` itself (not by
 #     --show-stats, which exits 0 with zero counts when no server is running): a server that will not start
@@ -503,8 +503,8 @@ putenv() {
   printf '%s=%s\n' "$1" "$2" >> "$genv"
 }
 
-# The write rule: a push to refs/heads/main (lothsahn: "Only CI builds of merged main may write"), the
-# one ref the server grants a write token to; a repository whose default branch is another gets no writes.
+# The shared server's write rule: a push to refs/heads/main (lothsahn: "Only CI builds of merged main may
+# write"), the one ref the server grants a write token to. The machine's own folder is written by every job (w8290).
 write=0
 if [ "${GITHUB_EVENT_NAME:-}" = push ] && [ "${GITHUB_REF:-}" = refs/heads/main ]; then
   write=1
@@ -547,8 +547,8 @@ if [ "$remote" = 1 ] && [ "$write" = 1 ]; then
   fi
 fi
 
-# The local cache. `mach` is the machine's folder. Every job but a write job reads it, read-only. A write job
-# that uploads, or that has a machine folder to fill, reads a fresh folder of its own instead (see the header):
+# The local cache. `mach` is the machine's folder, which every job but a main push reads and writes directly
+# (w8290). A main push reads a fresh folder of its own instead, copied into `mach` at stop (see the header):
 # nothing a pull request wrote there can reach the shared cache.
 mach=${LOCAL_DIR:-${FF_COMPILE_CACHE_DIR:-}}
 if [ -n "$mach" ] && ! mkdir -p "$mach" 2>/dev/null; then
@@ -598,13 +598,12 @@ gb=${LOCAL_GB:-${FF_COMPILE_CACHE_GB:-10}}
 case "$gb" in ''|*[!0-9]*) gb=0 ;; *) [ "${#gb}" -le 6 ] && gb=$((10#$gb)) || gb=0 ;; esac
 [ "$gb" -ge 1 ] || { warn "local-gb '${LOCAL_GB:-${FF_COMPILE_CACHE_GB:-10}}' is not a whole number from 1 to 999999; using 10"; gb=10; }
 
-mode=READ_ONLY; [ "$write" = 1 ] && mode=READ_WRITE
+# Every local level is written (w8290), the machine's folder and a job's own alike, each held to local-gb:
+# sccache trims its disk level to its cap when it first reads it and as it writes.
+mode=READ_WRITE
 if [ -n "$ldir" ]; then
   setenv SCCACHE_DIR "$(nativepath "$ldir")"
-  # sccache trims its disk level to its cap when it first reads it, READ_ONLY or not. A reader of the machine's
-  # folder is given a cap it never reaches, so it removes nothing; the copy at the end of a write job holds the
-  # folder to local-gb.
-  if [ "$ldir" = "$mach" ]; then setenv SCCACHE_CACHE_SIZE 1000000G; else setenv SCCACHE_CACHE_SIZE "${gb}G"; fi
+  setenv SCCACHE_CACHE_SIZE "${gb}G"
   setenv SCCACHE_LOCAL_RW_MODE "$mode"
 fi
 if [ "$remote" = 1 ]; then
