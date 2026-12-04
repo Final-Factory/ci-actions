@@ -95,7 +95,7 @@
 #
 # Env (from action.yml): VERB (start|stop), SERVER (the cache address), LOCAL_DIR, LOCAL_GB, BASEDIRS (extra
 # sccache base directories, one per line), UPLOAD_SECONDS. RUST_CACHE_START_SECS, RUST_CACHE_CALL_SECS,
-# RUST_CACHE_COPY_SECS (15, 5 and 120), RUST_CACHE_BREAKER_SECS (5) and RUST_CACHE_PROC (/proc) are for the tests. From the runner: GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_REPOSITORY,
+# RUST_CACHE_COPY_SECS (15, 5 and 120), RUST_CACHE_BREAKER_SECS (5), RUST_CACHE_PROC (/proc) and RUST_CACHE_CYGPATH (cygpath) are for the tests. From the runner: GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_REPOSITORY,
 # GITHUB_WORKSPACE, GITHUB_ENV, CARGO_HOME, RUNNER_OS, RUNNER_NAME, RUNNER_TEMP, ACTIONS_ID_TOKEN_REQUEST_URL
 # and ACTIONS_ID_TOKEN_REQUEST_TOKEN (present only when the job has `id-token: write`), FFGHR_GIT_MIRROR (an
 # FFBox runner without an address is route local). From the machine: FF_COMPILE_CACHE_URL,
@@ -485,8 +485,10 @@ if [ -z "$scc" ]; then
 fi
 
 # A native path for GITHUB_ENV and the sccache server on Windows, where sccache is a Windows program.
+# RUST_CACHE_CYGPATH names the command, so the tests can take it away on a host whose /usr/bin has one (Git Bash).
+cyg=${RUST_CACHE_CYGPATH:-cygpath}
 nativepath() {
-  if [ "${RUNNER_OS:-}" = Windows ] && command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi
+  if [ "${RUNNER_OS:-}" = Windows ] && command -v "$cyg" >/dev/null 2>&1; then "$cyg" -m "$1"; else printf '%s' "$1"; fi
 }
 # setenv NAME VALUE: for the sccache server started below and for the job's later steps.
 setenv() {
@@ -631,7 +633,7 @@ addbd() { [ -n "$1" ] || return 0; bd=${bd:+$bd$sep}$1; }
 cargohome=${CARGO_HOME:-}
 if [ -z "$cargohome" ] && [ -n "${HOME:-}" ]; then
   cargohome=$HOME/.cargo
-  if [ "${RUNNER_OS:-}" = Windows ] && command -v cygpath >/dev/null 2>&1; then cargohome=$(cygpath -w "$cargohome"); fi
+  if [ "${RUNNER_OS:-}" = Windows ] && command -v "$cyg" >/dev/null 2>&1; then cargohome=$("$cyg" -w "$cargohome"); fi
 fi
 if [ -n "$cargohome" ]; then setenv CARGO_HOME "$cargohome" || cargohome=; fi
 addbd "${GITHUB_WORKSPACE:-}"; addbd "$cargohome"; addbd "${RUNNER_TEMP:-}"

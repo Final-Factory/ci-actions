@@ -19,7 +19,8 @@ echo "$*" >> "$TMPD/scc.log"
 [ "$1" = --start-server ] && env | grep -E '^(SCCACHE_|RUSTC_WRAPPER|CARGO_HOME=)' | sort > "$TMPD/scc.env"
 if [ "${SCC_HANG:-}" = "$1" ]; then
   # What MSYS keeps for a native process: its Windows pid, in /proc/PID/winpid (RUST_CACHE_PROC stands in for /proc).
-  [ -n "${RUST_CACHE_PROC:-}" ] && { mkdir -p "$RUST_CACHE_PROC/$$"; echo 4242 > "$RUST_CACHE_PROC/$$/winpid"; }
+  # SCC_NO_WINPID=1: it kept none.
+  [ -n "${RUST_CACHE_PROC:-}" ] && [ "${SCC_NO_WINPID:-0}" != 1 ] && { mkdir -p "$RUST_CACHE_PROC/$$"; echo 4242 > "$RUST_CACHE_PROC/$$/winpid"; }
   exec sleep 30
 fi
 case "$1" in
@@ -57,8 +58,9 @@ case "$1" in
 esac
 exit 0
 FAKE
-mkdir -p "$tmp/bincyg" "$tmp/binw" "$tmp/bincp"
+mkdir -p "$tmp/bincyg" "$tmp/binw" "$tmp/bincp" "$tmp/binl" "$tmp/noproc"
 printf '#!/usr/bin/env bash\necho MINGW64_NT-10.0\n' > "$tmp/binw/uname"; chmod +x "$tmp/binw/uname"
+printf '#!/usr/bin/env bash\necho Linux\n' > "$tmp/binl/uname"; chmod +x "$tmp/binl/uname"
 # shellcheck disable=SC2016  # the fake scripts expand their own variables
 printf '#!/usr/bin/env bash\necho "$*" >> "$TMPD/taskkill.log"\n' > "$tmp/bin/taskkill"; chmod +x "$tmp/bin/taskkill"
 # A cp that is killed half way: it has written part of the file, and then does not finish.
@@ -131,8 +133,8 @@ run() {   # env assignments... ; prints the script's exit status
              ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN FF_COMPILE_CACHE_URL FF_COMPILE_CACHE_DIR \
              FF_COMPILE_CACHE_GB FF_SCCACHE FF_SCCACHE_PORT FF_RUST_CACHE_ON FF_RUST_CACHE_UPLOAD FF_RUST_CACHE_SERVER \
              FF_RUST_CACHE_COPY_TO UPLOAD_SECONDS RUST_CACHE_START_SECS RUST_CACHE_CALL_SECS RUST_CACHE_COPY_SECS \
-             FF_RUST_CACHE_GB FF_RUST_CACHE_SCC RUST_CACHE_BREAKER_SECS RUST_CACHE_PROC HEALTH HEALTH_SLOW CHECK OIDC TOKEN HEAD_HAS HEAD_EXIT PUT_FAIL \
-             PUT_RC PUT_SLOW SCC_START_FAIL SCC_STATS_FAIL SCC_DIES SCC_HANG SCC_WHO; do unset "$v"; done
+             FF_RUST_CACHE_GB FF_RUST_CACHE_SCC RUST_CACHE_BREAKER_SECS RUST_CACHE_PROC RUST_CACHE_CYGPATH HEALTH HEALTH_SLOW CHECK OIDC TOKEN HEAD_HAS HEAD_EXIT PUT_FAIL \
+             PUT_RC PUT_SLOW SCC_START_FAIL SCC_STATS_FAIL SCC_DIES SCC_HANG SCC_NO_WINPID SCC_WHO; do unset "$v"; done
     env PATH="$tmp/bin:/usr/bin:/bin" TMPD="$tmp" GITHUB_ENV="$tmp/genv" \
         GITHUB_REPOSITORY=Final-Factory/ffu GITHUB_WORKSPACE=/w/ffu RUNNER_TEMP="$tmp/rt" RUNNER_NAME=r1 \
         HOME=/home/t RUNNER_OS=Linux GITHUB_EVENT_NAME=pull_request GITHUB_REF=refs/pull/7/merge RUST_CACHE_BREAKER_SECS=600 \
@@ -501,12 +503,16 @@ run PATH="$tmp/bin:$tmp/bincyg:/usr/bin:/bin" RUNNER_OS=Windows FF_COMPILE_CACHE
 check "the machine's folder a pull request reads" "$(genv SCCACHE_DIR)" "W:$tmp/c"
 run PATH="$tmp/bin:$tmp/bincyg:/usr/bin:/bin" RUNNER_OS=Linux FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null
 check "not on Linux, even when cygpath is there" "$(genv SCCACHE_DIR)" "$tmp/c"
-run RUNNER_OS=Windows FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null
+# Git Bash has a real cygpath in /usr/bin, which PATH cannot leave out: name one that is not there.
+run RUNNER_OS=Windows RUST_CACHE_CYGPATH=no-such-cygpath FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null
 check "no cygpath: left as it is" "$(genv SCCACHE_DIR)" "$tmp/c"
 
 echo "a port that something else holds"
-if command -v python3 >/dev/null 2>&1; then
-  python3 -I -c 'import socket, time
+# A Python that runs: on Windows python3 can be the Microsoft Store's stub, which is found but runs nothing.
+py=
+for c in python3 python; do "$c" -I -c pass >/dev/null 2>&1 && { py=$c; break; }; done
+if [ -n "$py" ]; then
+  "$py" -I -c 'import socket, time
 s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(5)
 print(s.getsockname()[1], flush=True); time.sleep(120)' > "$tmp/lport" &
   lpid=$!
@@ -521,7 +527,7 @@ print(s.getsockname()[1], flush=True); time.sleep(120)' > "$tmp/lport" &
   kill "$lpid" 2>/dev/null; wait "$lpid" 2>/dev/null; lpid=
   check "the same port, free now: the server is started" "$(run FF_COMPILE_CACHE_DIR="$tmp/c" FF_SCCACHE_PORT="$lp" >/dev/null; genv FF_RUST_CACHE_ON)" 1
 else
-  echo "  skip a port that something else holds: no python3"
+  echo "  skip a port that something else holds: no python"
 fi
 
 echo "an sccache server that will not start"
@@ -555,9 +561,11 @@ echo "a hung sccache on Windows: the native process is ended too"
 run PATH="$tmp/binw:$tmp/bin:/usr/bin:/bin" RUST_CACHE_PROC="$tmp/proc" FF_COMPILE_CACHE_DIR="$tmp/c" RUST_CACHE_START_SECS=1 RUST_CACHE_CALL_SECS=1 SCC_HANG=--start-server >/dev/null
 check "taskkill //F //T on the Windows pid MSYS keeps in /proc/PID/winpid" "$(cat "$tmp/taskkill.log" 2>/dev/null | head -n 1)" "//F //T //PID 4242"
 check "  the job carries on without a cache" "$(tail -n 1 "$tmp/genv")" "RUSTC_WRAPPER="
-run PATH="$tmp/binw:$tmp/bin:/usr/bin:/bin" FF_COMPILE_CACHE_DIR="$tmp/c" RUST_CACHE_START_SECS=1 RUST_CACHE_CALL_SECS=1 SCC_HANG=--start-server >/dev/null
+# A /proc of our own where MSYS kept no winpid: on a real Windows host /proc has the real one.
+run PATH="$tmp/binw:$tmp/bin:/usr/bin:/bin" RUST_CACHE_PROC="$tmp/noproc" SCC_NO_WINPID=1 FF_COMPILE_CACHE_DIR="$tmp/c" RUST_CACHE_START_SECS=1 RUST_CACHE_CALL_SECS=1 SCC_HANG=--start-server >/dev/null
 check "no winpid file: no taskkill, nothing fails" "$(exists "$tmp/taskkill.log") $(tail -n 1 "$tmp/genv")" "no RUSTC_WRAPPER="
-run PATH="$tmp/bin:/usr/bin:/bin" RUST_CACHE_PROC="$tmp/proc" FF_COMPILE_CACHE_DIR="$tmp/c" RUST_CACHE_START_SECS=1 RUST_CACHE_CALL_SECS=1 SCC_HANG=--start-server >/dev/null
+# A uname that says Linux: the real one says MINGW under Git Bash.
+run PATH="$tmp/binl:$tmp/bin:/usr/bin:/bin" RUST_CACHE_PROC="$tmp/proc" FF_COMPILE_CACHE_DIR="$tmp/c" RUST_CACHE_START_SECS=1 RUST_CACHE_CALL_SECS=1 SCC_HANG=--start-server >/dev/null
 check "not on a Windows host: taskkill is never called" "$(exists "$tmp/taskkill.log")" no
 rm -rf "$tmp/proc"
 
