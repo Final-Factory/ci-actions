@@ -96,7 +96,8 @@ m2=$(mark); before=$(files "$T/mach")
 ( jenv 2 pull_request refs/pull/7/merge; jstart; rc a; rc b; rc c; rc d; jstat; "$sccache" --show-stats --stats-format=json | tr -d '\n' | sed -n 's/.*"max_cache_size":\([0-9]*\).*/MAX \1/p'; echo; jstop ) > "$T/leg2.out" 2>&1
 check "three hits, and d its one miss" "$(sed -n 's/^STATS //p' "$T/leg2.out")" "3 1"
 check "the shared cache is asked only for d, which the folder lacks, and nothing is written there" "$(req "$m2" | grep -c '^GET /cache/.*/[0-9a-f]\{64\}') $(req "$m2" | grep -c '^PUT ')" "1 0"
-check "sccache's own limit for the machine's folder is local-gb (w8290: the job writes it and evicts to it)" "$(sed -n 's/^MAX //p' "$T/leg2.out")" 1073741824
+check "sccache never evicts in the machine's folder (review w8290 D1/D2): its limit is 1000000G" "$(sed -n 's/^MAX //p' "$T/leg2.out")" 1073741824000000
+check "stop held the folder to local-gb with its own trim" "$(grep -c "^rust-cache: the machine's cache folder .* held to 1 GB: evicted 0" "$T/leg2.out")" 1
 check "the pull request wrote its miss to the machine's folder (w8290), and no token was used" "$(files "$T/mach") $(grep -c 'token' "$T/req.log")" "$((before + 1)) 1"
 check "its stop: nothing uploaded, nothing copied, no request but d's GET" "$(grep -c '^rust-cache: upload\|^rust-cache: copy' "$T/leg2.out") $(req "$m2" | grep -c -v '^GET /v1/health\|\.sccache_check')" "0 1"
 

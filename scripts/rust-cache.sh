@@ -24,7 +24,7 @@
 #
 # Nothing a pull request leaves in the machine folder is uploaded. Pull request code runs as the same user on
 # the same runner, and every job writes the machine's cache folder (FF_COMPILE_CACHE_DIR) directly, READ_WRITE,
-# with the machine's cap (local-gb): sccache trims the folder to that cap when it first reads it. The accepted
+# held to the machine's cap (local-gb) by the stop step, which follows no link (trim_files). The accepted
 # risk (lothsahn, w8290): a tampered build can plant an entry that later builds on the machine reuse. A job that
 # writes the shared server (a push to main) therefore does not read it: its disk level is a fresh
 # folder of its own under RUNNER_TEMP, READ_WRITE, and `stop` uploads from that folder alone. (Processes of the
@@ -311,7 +311,7 @@ upload_main() {
 # by mtime until it is under. "copied existed failed evicted" is kept in COUNTFILE as it goes, as the run is
 # under a time limit.
 copy_files() {
-  local src=$1 dst=$2 cf=$3 gbcap=$4 n=0 ex=0 fl=0 ev=0 f d t lst capb total
+  local src=$1 dst=$2 cf=$3 gbcap=$4 n=0 ex=0 fl=0 ev=0 f d t
   printf '0 0 0 0\n' > "$cf"
   while IFS= read -r f; do
     entry_key "$f" "$src" || continue
@@ -326,6 +326,17 @@ copy_files() {
     fi
     printf '%s %s %s %s\n' "$n" "$ex" "$fl" "$ev" > "$cf"
   done < <(find "$src" -type f 2>/dev/null)
+  trim_files "$dst" "$cf" "$gbcap"
+}
+
+# shellcheck disable=SC2329  # run through run_limited
+# trim_files DST COUNTFILE GB: hold DST to GB gigabytes, stray temp files over an hour old first, then the oldest
+# entries by mtime, counting into the fourth number of COUNTFILE. find never follows a link (neither DST itself nor one
+# inside it), so this deletes only files in the folder (w8290: a worker may write the folder; review w8290 D1/D2).
+trim_files() {
+  local dst=$1 cf=$2 gbcap=$3 n=0 ex=0 fl=0 ev=0 f lst capb total
+  read -r n ex fl ev < "$cf" 2>/dev/null
+  [ -d "$dst" ] && [ ! -L "$dst" ] || return 0
   find "$dst" -type f -name '.sccachetmp-*' -mmin +60 -exec rm -f {} + 2>/dev/null
   case "$gbcap" in ''|*[!0-9]*|0) return 0 ;; esac
   lst=$cf.lst
@@ -358,6 +369,24 @@ copy_main() {
   rm -f "$cf" "$cf.lst" "$cf.lst.e" "$cf.lst.d"
   say "copy to the machine's cache folder $dst: copied $n, already there $ex, failed $fl, evicted $ev, $SECONDS s"
   [ "$rc" -ne 0 ] && warn "the copy was stopped at its time limit of $copysecs s"
+  return 0
+}
+
+# After a job that wrote the machine's folder directly (w8290): its server never evicts (see start), so the folder is
+# held to its cap here, by the same trim as copy_main's.
+trim_main() {
+  local dst=${FF_RUST_CACHE_TRIM:-} cf ev rc
+  [ -d "$dst" ] || return 0
+  cf=$tmpd/sccache-trim-$$.count
+  printf '0 0 0 0\n' > "$cf"
+  SECONDS=0
+  run_limited "$copysecs" trim_files "$dst" "$cf" "${FF_RUST_CACHE_GB:-}" 2>/dev/null
+  rc=$?
+  ev=0
+  read -r _ _ _ ev < "$cf" 2>/dev/null
+  rm -f "$cf" "$cf.lst" "$cf.lst.e" "$cf.lst.d"
+  say "the machine's cache folder $dst held to ${FF_RUST_CACHE_GB:-?} GB: evicted $ev, $SECONDS s"
+  [ "$rc" -ne 0 ] && warn "the trim was stopped at its time limit of $copysecs s"
   return 0
 }
 
@@ -466,6 +495,7 @@ if [ "$VERB" = stop ]; then
     upload_main
   fi
   [ -n "${FF_RUST_CACHE_COPY_TO:-}" ] && copy_main
+  [ -n "${FF_RUST_CACHE_TRIM:-}" ] && trim_main
   exit 0
 fi
 
@@ -551,7 +581,10 @@ fi
 # (w8290). A main push reads a fresh folder of its own instead, copied into `mach` at stop (see the header):
 # nothing a pull request wrote there can reach the shared cache.
 mach=${LOCAL_DIR:-${FF_COMPILE_CACHE_DIR:-}}
-if [ -n "$mach" ] && ! mkdir -p "$mach" 2>/dev/null; then
+if [ -n "$mach" ] && [ -L "$mach" ]; then
+  # review w8290 D1: workers may write the folder's parent; the server and the trim below run outside any fence
+  warn "the local compile cache folder '$mach' is a link; not using it"; mach=
+elif [ -n "$mach" ] && ! mkdir -p "$mach" 2>/dev/null; then
   warn "cannot create the local compile cache folder '$mach'; not using it"; mach=
 fi
 ldir=$mach
@@ -598,12 +631,18 @@ gb=${LOCAL_GB:-${FF_COMPILE_CACHE_GB:-10}}
 case "$gb" in ''|*[!0-9]*) gb=0 ;; *) [ "${#gb}" -le 6 ] && gb=$((10#$gb)) || gb=0 ;; esac
 [ "$gb" -ge 1 ] || { warn "local-gb '${LOCAL_GB:-${FF_COMPILE_CACHE_GB:-10}}' is not a whole number from 1 to 999999; using 10"; gb=10; }
 
-# Every local level is written (w8290), the machine's folder and a job's own alike, each held to local-gb:
-# sccache trims its disk level to its cap when it first reads it and as it writes.
+# Every local level is written (w8290), the machine's folder and a job's own alike. A job's own folder is its server's
+# to trim (local-gb). The machine's folder is not: workers can write in it, and sccache's eviction, outside any fence,
+# deletes by the paths it indexed, through any link a worker swapped in after (review w8290 D1/D2, measured). So on
+# the machine's folder the server's cap is far above anything the folder reaches (it never evicts) and stop holds the
+# folder to local-gb with find, which follows no link (trim_files).
 mode=READ_WRITE
+cap="${gb}G"
+trim=
+if [ -n "$ldir" ] && [ -z "$copyto" ] && [ "$ldir" = "$mach" ]; then cap=1000000G; trim=$mach; fi
 if [ -n "$ldir" ]; then
   setenv SCCACHE_DIR "$(nativepath "$ldir")"
-  setenv SCCACHE_CACHE_SIZE "${gb}G"
+  setenv SCCACHE_CACHE_SIZE "$cap"
   setenv SCCACHE_LOCAL_RW_MODE "$mode"
 fi
 if [ "$remote" = 1 ]; then
@@ -661,6 +700,9 @@ if run_limited "$startsecs" "$scc" --start-server >/dev/null 2>&1; then
   fi
   if [ -n "$copyto" ]; then
     putenv FF_RUST_CACHE_COPY_TO "$(nativepath "$copyto")" && putenv FF_RUST_CACHE_GB "$gb"
+  fi
+  if [ -n "$trim" ]; then
+    putenv FF_RUST_CACHE_TRIM "$(nativepath "$trim")" && putenv FF_RUST_CACHE_GB "$gb"
   fi
   # An earlier start step of this job (the action used twice) may have left its breaker.
   bp=; [ -s "$brk_pid" ] && read -r bp < "$brk_pid"

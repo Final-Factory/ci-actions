@@ -215,7 +215,7 @@ check "a pull request writes the machine's folder (w8290)" "$(genv SCCACHE_LOCAL
 check "no remote settings" "$(count WEBDAV "$tmp/genv")" 0
 check "the server is started and its wrapper set" "$(genv RUSTC_WRAPPER)" "$tmp/bin/sccache"
 check "the server was started with the settings" "$(grep -c '^SCCACHE_DIR=' "$tmp/scc.env")" 1
-check "the machine's folder is written with the machine's cap (w8290)" "$(genv SCCACHE_CACHE_SIZE) $(senv SCCACHE_CACHE_SIZE)" "10G 10G"
+check "the machine's folder is written, its server never evicts, and stop holds it to the machine's cap (w8290, review D1/D2)" "$(genv SCCACHE_CACHE_SIZE) $(senv SCCACHE_CACHE_SIZE) $(genv FF_RUST_CACHE_TRIM) $(genv FF_RUST_CACHE_GB)" "1000000G 1000000G $tmp/c 10"
 
 HEALTHLINE="-fs --connect-timeout 1 --max-time 2 $S/v1/health"
 CHECKLINE="-s -o /dev/null -w %{http_code} --connect-timeout 1 --max-time 3 $S/cache/Final-Factory_ffu/.sccache_check"
@@ -232,7 +232,7 @@ run "${PUSH[@]}" FF_COMPILE_CACHE_DIR="$tmp/c" FF_COMPILE_CACHE_GB=25 LOCAL_GB=3
 check "local-gb input beats FF_COMPILE_CACHE_GB" "$(genv SCCACHE_CACHE_SIZE)" 3G
 check "no server at all: the same folder of its own, copied to the machine's at stop" "$(genv SCCACHE_DIR) $(genv FF_RUST_CACHE_COPY_TO)" "$PRIV $tmp/c"
 run FF_COMPILE_CACHE_DIR="$tmp/c" LOCAL_GB=lots >/dev/null
-check "a bad local-gb: warned; a pull request's limit is then 10G" "$(genv SCCACHE_CACHE_SIZE) $(count '^::warning::' "$tmp/log")" "10G 1"
+check "a bad local-gb: warned; a pull request's limit is then 10 GB" "$(genv FF_RUST_CACHE_GB) $(count '^::warning::' "$tmp/log")" "10 1"
 for bad in lots 0 00 -3 1.5 1000000; do
   run "${PUSH[@]}" FF_COMPILE_CACHE_DIR="$tmp/c" LOCAL_GB="$bad" FF_COMPILE_CACHE_GB="$bad" >/dev/null
   check "local-gb '$bad' (a write job): 10G, warned" "$(genv SCCACHE_CACHE_SIZE) $(genv FF_RUST_CACHE_GB) $(count '^::warning::' "$tmp/log")" "10G 10 1"
@@ -419,10 +419,28 @@ check "  under the limit: nothing more goes" "$(stoprun >/dev/null; grep -c 'evi
 echo "a job that did not write never uploads, copies or reads a folder a pull request cannot write"
 run SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" "${OIDCENV[@]}" >/dev/null
 check "a pull request reads and writes the machine's folder (w8290)" "$(genv SCCACHE_DIR) $(genv SCCACHE_LOCAL_RW_MODE) $(count COPY_TO "$tmp/genv") $(count FF_RUST_CACHE_UPLOAD "$tmp/genv")" "$tmp/c READ_WRITE 0 0"
-check "  with the machine's cap" "$(genv SCCACHE_CACHE_SIZE) $(senv SCCACHE_CACHE_SIZE)" "10G 10G"
+check "  its server never evicts there; stop trims it to the machine's cap" "$(genv SCCACHE_CACHE_SIZE) $(senv SCCACHE_CACHE_SIZE) $(genv FF_RUST_CACHE_TRIM) $(genv FF_RUST_CACHE_GB)" "1000000G 1000000G $tmp/c 10"
 entry "$(key ad9 8)" "$tmp/c"
 check "a pull request's stop: exits 0" "$(stoprun "${OIDCENV[@]}")" 0
 check "  no OIDC, no HEAD, no PUT: curl never ran; nothing copied" "$(exists "$tmp/curl.log") $(count 'copy to' "$tmp/log")" "no 0"
+check "  the folder held to 10 GB, nothing over it" "$(grep '^rust-cache: the machine' "$tmp/log" | sed 's/, [0-9]* s$/, N s/')" "rust-cache: the machine's cache folder $tmp/c held to 10 GB: evicted 0, N s"
+
+echo "a pull request: stop holds the machine's folder to local-gb and deletes nothing through a link (review w8290 D1/D2)"
+rm -rf "$tmp/c" "$tmp/victim"; mkdir -p "$tmp/c" "$tmp/victim"
+run SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" LOCAL_GB=1 >/dev/null
+KA=$(key a1a 1); KB=$(key b2b 2); KC=$(key c3c 3); KV=$(key d4d 4)
+for k in "$KA" "$KB" "$KC"; do entry "$k" "$tmp/c"; dd if=/dev/null of="$tmp/c/${k:0:1}/${k:1:1}/$k" bs=1 count=0 seek=419430400 2>/dev/null; done
+touch -t 202001010000 "$tmp/c/${KA:0:1}/${KA:1:1}/$KA"; touch -t 202101010000 "$tmp/c/${KB:0:1}/${KB:1:1}/$KB"; touch -t 202201010000 "$tmp/c/${KC:0:1}/${KC:1:1}/$KC"
+# a worker's link inside the folder, to a folder that looks like entries, older than any of them
+mkdir -p "$tmp/victim/${KV:1:1}"; dd if=/dev/null of="$tmp/victim/${KV:1:1}/$KV" bs=1 count=0 seek=419430400 2>/dev/null
+touch -t 201901010000 "$tmp/victim/${KV:1:1}/$KV"; ln -s "$tmp/victim" "$tmp/c/${KV:0:1}"
+check "exits 0" "$(stoprun)" 0
+check "the oldest entry in the folder goes, the others stay, and the file behind the link is not touched" "$(exists "$tmp/c/${KA:0:1}/${KA:1:1}/$KA") $(exists "$tmp/c/${KB:0:1}/${KB:1:1}/$KB") $(exists "$tmp/c/${KC:0:1}/${KC:1:1}/$KC") $(exists "$tmp/victim/${KV:1:1}/$KV")" "no yes yes yes"
+check "  it says how many" "$(grep '^rust-cache: the machine' "$tmp/log" | sed 's/, [0-9]* s$/, N s/')" "rust-cache: the machine's cache folder $tmp/c held to 1 GB: evicted 1, N s"
+rm -rf "$tmp/c" "$tmp/c2"; mkdir -p "$tmp/c2"; ln -s "$tmp/c2" "$tmp/c"
+run SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null
+check "a machine folder that is itself a link is not used, with a warning" "$(count "$tmp/c" "$tmp/genv") $(count 'is a link; not using it' "$tmp/log")" "0 1"
+rm -f "$tmp/c"; rm -rf "$tmp/c2" "$tmp/victim"; mkdir -p "$tmp/c"
 run GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/feature SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" "${OIDCENV[@]}" >/dev/null
 check "a push to another branch writes the machine's folder too" "$(genv SCCACHE_DIR) $(genv SCCACHE_LOCAL_RW_MODE)" "$tmp/c READ_WRITE"
 stoprun "${OIDCENV[@]}" >/dev/null
