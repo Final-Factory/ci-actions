@@ -652,6 +652,14 @@ check "  its port" "$(genv SCCACHE_SERVER_PORT)" 4411
 check "  its address is probed" "$(head -n 1 "$tmp/curl.log")" "-fs --connect-timeout 1 --max-time 2 $S/v1/health"
 check "  the job log says what it took" "$(count 'machine compile-cache config from .*: FF_COMPILE_CACHE_URL FF_COMPILE_CACHE_DIR FF_COMPILE_CACHE_GB FF_SCCACHE FF_SCCACHE_PORT$' "$tmp/log")" 1
 check "  the stop step reads it too: its sccache (the file's, none on PATH) is the one that stops the server" "$(stoprun PATH="$tmp/binc:/usr/bin:/bin" >/dev/null; count '--stop-server' "$tmp/scc.log")" 1
+run PATH="$tmp/binc:/usr/bin:/bin" HEALTH=1 >/dev/null
+check "the file removed mid-job (w8197): stop still stops the server, with the program start ran" "$(nomcf; stoprun PATH="$tmp/binc:/usr/bin:/bin") $(count '--stop-server' "$tmp/scc.log") $(count 'nothing to stop' "$tmp/log") $(exists "$tmp/scc.up")" "0 1 0 no"
+# shellcheck disable=SC2016  # the fake script expands its own variables
+printf '#!/usr/bin/env bash\necho "$*" >> "$TMPD/other-scc.log"\n' > "$tmp/other-scc"; chmod +x "$tmp/other-scc"
+check "  the start's program wins over a config file that names another one at stop" "$(rm -f "$tmp/other-scc.log"; mcf "FF_SCCACHE=$tmp/other-scc"; stoprun PATH="$tmp/binc:/usr/bin:/bin" >/dev/null; count '--stop-server' "$tmp/scc.log"; exists "$tmp/other-scc.log"; nomcf)" "1
+no"
+check "  start ignores an FF_RUST_CACHE_SCC it is handed: the program is the file's or PATH's" "$(run FF_RUST_CACHE_SCC="$tmp/other-scc" FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null; genv RUSTC_WRAPPER)" "$tmp/bin/sccache"
+mcf "FF_COMPILE_CACHE_URL=$S" "FF_COMPILE_CACHE_DIR=$tmp/c" "FF_COMPILE_CACHE_GB=3" "FF_SCCACHE=$tmp/mine" "FF_SCCACHE_PORT=4411"
 run PATH="$tmp/binc:/usr/bin:/bin" "${PUSH[@]}" HEALTH=1 >/dev/null
 check "  its cap (a write job's own folder)" "$(genv SCCACHE_CACHE_SIZE) $(genv FF_RUST_CACHE_GB)" "3G 3"
 run PATH="$tmp/binc:/usr/bin:/bin" FF_COMPILE_CACHE_DIR="$tmp/other" FF_SCCACHE_PORT=4499 HEALTH=1 >/dev/null
