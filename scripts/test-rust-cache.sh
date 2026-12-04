@@ -480,6 +480,7 @@ check "in 4300..4799" "$([ "$p1" -ge 4300 ] && [ "$p1" -le 4799 ] && [ "$p2" -ge
 run FF_COMPILE_CACHE_DIR="$tmp/c" RUNNER_NAME=r1 >/dev/null
 check "set by the runner's name: the same name, the same port" "$(genv SCCACHE_SERVER_PORT)" "$p1"
 check "idles out after 30 minutes" "$(genv SCCACHE_IDLE_TIMEOUT)" 1800
+check "a server that dies mid-build does not fail it: the client compiles locally (w8290)" "$(genv SCCACHE_IGNORE_SERVER_IO_ERROR)" 1
 check "error log under the runner's temp folder" "$(genv SCCACHE_ERROR_LOG)" "$tmp/rt/sccache-error.log"
 check "the server is started, and no server is stopped first: whatever answers on the port is not this job's" "$(tr '\n' ' ' < "$tmp/scc.log" | sed 's/ $//')" "--start-server"
 

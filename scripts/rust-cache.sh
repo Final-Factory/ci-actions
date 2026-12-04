@@ -641,6 +641,11 @@ setenv SCCACHE_BASEDIRS "$bd"
 
 setenv SCCACHE_SERVER_PORT "$port"
 setenv SCCACHE_IDLE_TIMEOUT 1800
+# Several servers now write the machine's folder (w8290). sccache 0.20.1's disk level is one writer's: each server
+# indexes the folder when it starts and evicts by that index, and a delete that fails other than "not found" panics
+# the server (src/lru_disk_cache/mod.rs, measured and sourced in w8290). A server that is gone must not fail the
+# build: the client then compiles locally, as a plain build would.
+setenv SCCACHE_IGNORE_SERVER_IO_ERROR 1
 setenv SCCACHE_ERROR_LOG "$(nativepath "$tmpd/sccache-error.log")"
 
 wrapper=$(nativepath "$scc")
