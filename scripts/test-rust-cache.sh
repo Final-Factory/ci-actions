@@ -131,7 +131,7 @@ run() {   # env assignments... ; prints the script's exit status
              ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN FF_COMPILE_CACHE_URL FF_COMPILE_CACHE_DIR \
              FF_COMPILE_CACHE_GB FF_SCCACHE FF_SCCACHE_PORT FF_RUST_CACHE_ON FF_RUST_CACHE_UPLOAD FF_RUST_CACHE_SERVER \
              FF_RUST_CACHE_COPY_TO UPLOAD_SECONDS RUST_CACHE_START_SECS RUST_CACHE_CALL_SECS RUST_CACHE_COPY_SECS \
-             FF_RUST_CACHE_GB RUST_CACHE_BREAKER_SECS RUST_CACHE_PROC HEALTH HEALTH_SLOW CHECK OIDC TOKEN HEAD_HAS HEAD_EXIT PUT_FAIL \
+             FF_RUST_CACHE_GB FF_RUST_CACHE_SCC RUST_CACHE_BREAKER_SECS RUST_CACHE_PROC HEALTH HEALTH_SLOW CHECK OIDC TOKEN HEAD_HAS HEAD_EXIT PUT_FAIL \
              PUT_RC PUT_SLOW SCC_START_FAIL SCC_STATS_FAIL SCC_DIES SCC_HANG SCC_WHO; do unset "$v"; done
     env PATH="$tmp/bin:/usr/bin:/bin" TMPD="$tmp" GITHUB_ENV="$tmp/genv" \
         GITHUB_REPOSITORY=Final-Factory/ffu GITHUB_WORKSPACE=/w/ffu RUNNER_TEMP="$tmp/rt" RUNNER_NAME=r1 \
@@ -383,6 +383,12 @@ entry "$K1"; entry "$K2"; entry "$K3"
 check "a write job with no server: stop copies and never calls curl; exit 0" "$(stoprun) $(exists "$tmp/curl.log") $(grep '^rust-cache: copy to' "$tmp/log" | sed 's/, [0-9]* s$/, N s/')" "0 no rust-cache: copy to the machine's cache folder $tmp/c: copied 3, already there 0, failed 0, evicted 0, N s"
 check "  all three are in the machine's folder, byte for byte" "$(cat "$tmp/c/${K3:0:1}/${K3:1:1}/$K3")" "zip-of-$K3"
 check "  a second stop adds nothing" "$(stoprun >/dev/null; grep '^rust-cache: copy to' "$tmp/log" | sed 's/, [0-9]* s$/, N s/')" "rust-cache: copy to the machine's cache folder $tmp/c: copied 0, already there 3, failed 0, evicted 0, N s"
+check "  the start step hands its sccache to stop" "$(genv FF_RUST_CACHE_SCC)" "$tmp/bin/sccache"
+rm -rf "$tmp/c"; mkdir -p "$tmp/c"
+check "  a stop step that would find no sccache of its own (w7864, run 47312614026) runs the start's, and copies" \
+  "$(stoprun PATH="$tmp/binc:/usr/bin:/bin" >/dev/null; grep '^rust-cache: copy to' "$tmp/log" | sed 's/, [0-9]* s$/, N s/')" "rust-cache: copy to the machine's cache folder $tmp/c: copied 3, already there 0, failed 0, evicted 0, N s"
+check "  with none at all, it warns and exits 0" \
+  "$(stoprun PATH="$tmp/binc:/usr/bin:/bin" FF_RUST_CACHE_SCC=) $(count '^::warning::.*finds none' "$tmp/log")" "0 1"
 rm -rf "$tmp/c"; mkdir -p "$tmp/c"; : > "$tmp/c/${K1:0:1}"     # a file where a folder is needed
 stoprun >/dev/null
 check "an entry that cannot be copied is counted, never fails the job" "$(grep '^rust-cache: copy to' "$tmp/log" | sed 's/, [0-9]* s$/, N s/') $(find "$tmp/c" -name '.sccachetmp*' | wc -l | tr -d ' ')" "rust-cache: copy to the machine's cache folder $tmp/c: copied 2, already there 0, failed 1, evicted 0, N s 0"
