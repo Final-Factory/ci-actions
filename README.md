@@ -74,16 +74,16 @@ own crates are never cached. Keep the build's `CARGO_*` environment equal to the
 | Input | |
 |---|---|
 | `verb` | `start` or `stop`. Required |
-| `server` | The shared cache, `http://host:port`. Empty: the runner's environment variable `FF_COMPILE_CACHE_URL`, which FF Factory's installer sets per machine. Neither: no shared cache. Nothing in this repository or in a workflow names an address, so a second cache on another network is a change to that machine's config, not to a workflow |
-| `local-dir` | The local cache folder. Empty: `FF_COMPILE_CACHE_DIR`; neither: no local cache |
-| `local-gb` | The local cache's size limit in GB. Empty: `FF_COMPILE_CACHE_GB`, else 10 |
+| `server` | The shared cache, `http://host:port`. Empty: `FF_COMPILE_CACHE_URL`, from the runner's environment or the machine's config file (below). Neither: no shared cache. Nothing in this repository or in a workflow names an address, so a second cache on another network is a change to that machine's config, not to a workflow |
+| `local-dir` | The local cache folder. Empty: `FF_COMPILE_CACHE_DIR` (environment or the machine's config file); neither: no local cache |
+| `local-gb` | The local cache's size limit in GB. Empty: `FF_COMPILE_CACHE_GB` (environment or the machine's config file), else 10 |
 | `upload-seconds` | The most time `stop` may spend uploading, in seconds. Default 120 |
 | `basedirs` | More folders to treat as the root of a path, one per line. The workspace, `CARGO_HOME` and the runner's temp folder are always in, so the same crate at another path is the same cache key |
 
 ### Which cache a job uses
 
 The cache address picks the route, the same way for `rust-cache` and `workspace` (`scripts/cache-route.sh`, tested by
-`scripts/test-cache-route.sh`). The address is the `server` input, else the runner's `FF_COMPILE_CACHE_URL`.
+`scripts/test-cache-route.sh`). The address is the `server` input, else `FF_COMPILE_CACHE_URL` (the runner's environment, else the machine's config file below).
 
 | Route | The address | What it means |
 |---|---|---|
@@ -97,7 +97,19 @@ about where the host starts in `http://127.0.0.1@evil`, so it is never taken for
 `127.0.0.1.evil.com` and `localhost.example` are network hosts (`lan`), never `local`. A machine that runs a cache server on
 its own loopback is `local` too, so `rust-cache` does nothing there: point it at the machine's network address instead.
 
-`FF_SCCACHE` (also from the installer) is the sccache to run, else the one on `PATH`; with neither, `start` does nothing.
+`FF_SCCACHE` (also from the machine's config) is the sccache to run, else the one on `PATH`; with neither, `start` does nothing.
+
+**The machine's config file.** FF Factory's daemon keeps one file in each runner's work folder, `<work folder>/.ff-compile-cache.env`
+(the work folder is the parent of `RUNNER_TEMP`, so `V:\ffw\r1\_work` for a `RUNNER_TEMP` of `V:\ffw\r1\_work\_temp`), with
+`KEY=value` lines for `FF_COMPILE_CACHE_URL`, `FF_COMPILE_CACHE_DIR`, `FF_COMPILE_CACHE_GB`, `FF_SCCACHE` and `FF_SCCACHE_PORT`.
+`rust-cache` and `workspace` both read it first (`scripts/machine-config.sh`), so they see the same address and pick the same
+route, a change applies to the next job, and nothing on the runner is restarted. It is parsed, never sourced: only those five
+names are taken. A value is taken literally: no quote stripping (`"x"` keeps its quotes), a `$(...)` in it is text and is not
+run. A line with no value, a value with a control character (a tab or a stray CR as much as a line break) and any line that is
+not exactly `NAME=value` (spaces around the `=`, a comment, `export`) are skipped. If a name is on two lines, the first one
+with a value wins. A name the runner's environment already has is left alone, empty too, so an explicit variable, an action
+input and `FF_COMPILE_CACHE_URL=` (the way to opt out of the shared cache) win over the file. On Git Bash the Windows `RUNNER_TEMP` is converted with
+`cygpath -u` (else its backslashes become slashes). A missing or unreadable file is silent and means no machine config.
 
 - **FFBox runners do nothing.** Their address is a localhost one (route `local`), so they keep using the host's folder
   cache through `workspace`, and get no slower. A LAN address on an FFBox runner, in `server:` or in `FF_COMPILE_CACHE_URL`,
@@ -167,7 +179,7 @@ paths (`cygpath`, `taskkill`) are written from the documentation and are not ver
 `SCCACHE_WEBDAV_DISABLE_CREATE_DIR`, `SCCACHE_SKIP_CACHE_CHECK`, `SCCACHE_CACHE_READ_TIMEOUT_SECS=3` (a stalled cache read stops holding a compile for a minute; only with a shared cache),
 `SCCACHE_BASEDIRS` (separated by `;` on Windows, `:` elsewhere), and `CARGO_HOME` (its value when set, else `$HOME/.cargo`, in the
 Windows form from `cygpath -w` there; always exported, and always one of the base directories),
-`SCCACHE_SERVER_PORT` (the runner's `FF_SCCACHE_PORT` when the installer set one, which is how two runners on one machine
+`SCCACHE_SERVER_PORT` (the runner's `FF_SCCACHE_PORT` when the machine's config sets one, which is how two runners on one machine
 get different servers; else 4300 plus a hash of the runner's name modulo 500, which can collide, and then the second job finds the port held and builds without a cache), `SCCACHE_IDLE_TIMEOUT=1800` and `SCCACHE_ERROR_LOG`. When both the disk and the server are on, also
 `SCCACHE_MULTILEVEL_CHAIN=disk,webdav` and `SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=ignore`; with one level they are left unset
 (sccache 0.20.1 takes a one-entry chain, but it behaves as the plain setting, and the plain read-only modes work). Whether the server started is the exit status of `sccache --start-server` (`--show-stats` exits 0 with zero stats when no

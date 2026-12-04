@@ -5,8 +5,10 @@
 # w7864. The decisions (lothsahn): only CI builds of merged main may write, everything else only reads;
 # a worker that cannot reach the server "should just fall back to doing a build as they would when the
 # cache is not available"; the server's address is a parameter, "passed in via a config in the worker",
-# so nothing here names one: the `server` input, else the runner's FF_COMPILE_CACHE_URL (set per
-# machine by FF Factory's installer). A second cache on another network is a change to that config.
+# so nothing here names one: the `server` input, else the machine's FF_COMPILE_CACHE_URL (FF Factory's daemon
+# writes it, with the machine's other cache settings, to `<runner work folder>/.ff-compile-cache.env`, which
+# machine-config.sh reads; an environment variable of the same name wins, empty too). A second cache on another network
+# is a change to that config.
 #
 # The route is picked by the cache address (cache-route.sh): `local` (a localhost address, or none on an
 # FFBox runner, which is given a localhost one) is the host's folder cache, `lan` a cache server across the
@@ -97,8 +99,9 @@
 # GITHUB_WORKSPACE, GITHUB_ENV, CARGO_HOME, RUNNER_OS, RUNNER_NAME, RUNNER_TEMP, ACTIONS_ID_TOKEN_REQUEST_URL
 # and ACTIONS_ID_TOKEN_REQUEST_TOKEN (present only when the job has `id-token: write`), FFGHR_GIT_MIRROR (an
 # FFBox runner without an address is route local). From the machine: FF_COMPILE_CACHE_URL,
-# FF_COMPILE_CACHE_DIR, FF_COMPILE_CACHE_GB, FF_SCCACHE, FF_SCCACHE_PORT (the installer's unique port for this
-# runner's sccache server; else a hash of the runner's name). From the start step, for stop: FF_RUST_CACHE_ON,
+# FF_COMPILE_CACHE_DIR, FF_COMPILE_CACHE_GB, FF_SCCACHE, FF_SCCACHE_PORT (the daemon's unique port for this
+# runner's sccache server; else a hash of the runner's name), from the environment or, for those it does not
+# have, from `<dirname RUNNER_TEMP>/.ff-compile-cache.env` (machine-config.sh). From the start step, for stop: FF_RUST_CACHE_ON,
 # FF_RUST_CACHE_UPLOAD, FF_RUST_CACHE_SERVER, FF_RUST_CACHE_COPY_TO, FF_RUST_CACHE_GB, and the SCCACHE_* it set.
 #
 # Never fails a job for a cache. Only a caller's mistake (an unknown verb) exits non-zero.
@@ -149,6 +152,13 @@ startsecs=${RUST_CACHE_START_SECS:-15} callsecs=${RUST_CACHE_CALL_SECS:-5} copys
 # Values that go into a curl config on stdin or into GITHUB_ENV are checked first: a line break or a
 # quote would write a second setting.
 safe() { case "$1" in ''|*[!A-Za-z0-9._~+/=-]*) return 1 ;; esac; }
+
+# The machine's compile-cache config (machine-config.sh: `<dirname RUNNER_TEMP>/.ff-compile-cache.env`, FF Factory's daemon's),
+# read here, at the start of every step, before anything below reads the FF_* names. ffbox-workspace.sh reads it the same way.
+d=${BASH_SOURCE[0]}; case "$d" in */*) d=${d%/*} ;; *) d=. ;; esac
+# shellcheck source=/dev/null
+. "$d/machine-config.sh"
+ff_machine_config
 
 tmpd=${RUNNER_TEMP:-${TMPDIR:-/tmp}}
 
@@ -469,8 +479,14 @@ nativepath() {
 }
 # setenv NAME VALUE: for the sccache server started below and for the job's later steps.
 setenv() {
-  case "$2" in *$'\n'*|*$'\r'*) warn "$1 has a line break; not set"; return 1 ;; esac
+  case "$2" in *[[:cntrl:]]*) warn "$1 has a control character; not set"; return 1 ;; esac
   export "$1=$2"
+  printf '%s=%s\n' "$1" "$2" >> "$genv"
+}
+# The other writes to GITHUB_ENV: a value with a control character (a CR as much as a line break) would write a second or a
+# garbled setting, so it is refused.
+putenv() {
+  case "$2" in *[[:cntrl:]]*) warn "$1 has a control character; not written"; return 1 ;; esac
   printf '%s=%s\n' "$1" "$2" >> "$genv"
 }
 
@@ -623,10 +639,10 @@ setenv RUSTC_WRAPPER "$wrapper"
 if run_limited "$startsecs" "$scc" --start-server >/dev/null 2>&1; then
   printf 'FF_RUST_CACHE_ON=1\n' >> "$genv"
   if [ "$upload" = 1 ]; then
-    printf 'FF_RUST_CACHE_UPLOAD=1\nFF_RUST_CACHE_SERVER=%s\n' "$server" >> "$genv"
+    putenv FF_RUST_CACHE_SERVER "$server" && putenv FF_RUST_CACHE_UPLOAD 1
   fi
   if [ -n "$copyto" ]; then
-    printf 'FF_RUST_CACHE_COPY_TO=%s\nFF_RUST_CACHE_GB=%s\n' "$(nativepath "$copyto")" "$gb" >> "$genv"
+    putenv FF_RUST_CACHE_COPY_TO "$(nativepath "$copyto")" && putenv FF_RUST_CACHE_GB "$gb"
   fi
   # An earlier start step of this job (the action used twice) may have left its breaker.
   bp=; [ -s "$brk_pid" ] && read -r bp < "$brk_pid"

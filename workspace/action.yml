@@ -24,7 +24,7 @@ inputs:
     description: "save: tar patterns, relative to the workspace (./target/tmp), one per line, left out of the entry."
     default: ''
   server:
-    description: "The cache address. Empty: the runner's FF_COMPILE_CACHE_URL. A localhost one (FFBox runners are given one), or none on an FFBox runner, uses the host's folder cache; a network (LAN) address turns the host workspace cache off: this action does nothing."
+    description: "The cache address. Empty: the runner's FF_COMPILE_CACHE_URL, from its environment or the machine's config file (`.ff-compile-cache.env` in the runner's work folder; the first line of a name wins, values are literal, an empty FF_COMPILE_CACHE_URL in the environment opts out). A localhost one (FFBox runners are given one), or none on an FFBox runner, uses the host's folder cache; a network (LAN) address turns the host workspace cache off: this action does nothing."
     default: ''
 outputs:
   ffbox:

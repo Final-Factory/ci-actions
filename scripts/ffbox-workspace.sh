@@ -40,8 +40,12 @@ fi
 # The route is picked by the cache address (w7864): a localhost one, or none while FFGHR_GIT_MIRROR is set,
 # is the host's folder cache, which is all this does. A network address or none is a cache server for
 # something else; whole workspaces are not served over the LAN, so it does nothing there, as off FFBox.
-# Sourcing the helper and asking runs no external command.
+# The address may come from the machine's config file (machine-config.sh, as rust-cache.sh reads it), so the two actions pick
+# the same route on a machine whose address is only in the file.
 d=${BASH_SOURCE[0]}; case "$d" in */*) d=${d%/*} ;; *) d=. ;; esac
+# shellcheck source=/dev/null
+. "$d/machine-config.sh"
+ff_machine_config
 # shellcheck source=/dev/null
 . "$d/cache-route.sh"
 ff_cache_route "${SERVER:-${FF_COMPILE_CACHE_URL:-}}"
