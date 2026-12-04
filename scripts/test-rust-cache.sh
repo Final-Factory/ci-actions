@@ -745,6 +745,11 @@ check "with cygpath: converted with -u, the file next to _temp is read" "$(run P
 check "  a trailing backslash too" "$(run PATH="$tmp/bincygu:$tmp/binc:/usr/bin:/bin" RUNNER_TEMP="V:\\ffw\\_work\\_temp\\" >/dev/null; genv RUSTC_WRAPPER)" "$tmp/mine"
 check "without cygpath: the backslashes become slashes and the same folder is read" "$(run PATH="$tmp/binc:/usr/bin:/bin" RUST_CACHE_CYGPATH=no-such-cygpath RUNNER_TEMP="$tmp/win\\ffw\\_work\\_temp" >/dev/null; genv RUSTC_WRAPPER) $(genv SCCACHE_SERVER_PORT)" "$tmp/mine 4413"
 check "a forward-slash Windows path (V:/ffw/_work/_temp) with cygpath: converted, read" "$(run PATH="$tmp/bincygu:$tmp/binc:/usr/bin:/bin" RUNNER_TEMP='V:/ffw/_work/_temp' >/dev/null; genv RUSTC_WRAPPER)" "$tmp/mine"
+# w8286: Git Bash's usertemp mount puts /tmp on TEMP, and the job sets TEMP=RUNNER_TEMP, so cygpath -u of the temp folder is /tmp
+mkdir -p "$tmp/bincygt"
+# shellcheck disable=SC2016  # the fake script expands its own variables
+printf '#!/usr/bin/env bash\n[ "$1" = -u ] || exit 1\ncase "$2" in *_temp|*_temp[/\\\\]) echo /tmp; exit 0 ;; esac\np=${2#?:}\necho "$TMPD/win${p//\\\\//}"\n' > "$tmp/bincygt/cygpath"; chmod +x "$tmp/bincygt/cygpath"
+check "cygpath -u answers /tmp for the temp folder (usertemp): the work folder is still found" "$(run PATH="$tmp/bincygt:$tmp/binc:/usr/bin:/bin" RUNNER_TEMP='V:\ffw\_work\_temp' >/dev/null; genv RUSTC_WRAPPER) $(genv SCCACHE_SERVER_PORT)" "$tmp/mine 4413"
 check "cygpath that fails: the path as it is, no file, silent" "$(printf '#!/usr/bin/env bash\nexit 1\n' > "$tmp/bincygu/cygpath.bad"; mkdir -p "$tmp/bincygf"; cp "$tmp/bincygu/cygpath.bad" "$tmp/bincygf/cygpath"; chmod +x "$tmp/bincygf/cygpath"; run PATH="$tmp/bincygf:$tmp/binc:/usr/bin:/bin" RUNNER_TEMP='V:\ffw\_work\_temp') $(count 'machine compile-cache' "$tmp/log")" "0 0"
 rm -rf "$tmp/win"
 
