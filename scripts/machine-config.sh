@@ -18,7 +18,7 @@
 #
 # Plain bash and POSIX tools. Prints one line when it took something.
 ff_machine_config() {
-  local d f lines line k v got= win= u
+  local d f lines line k v u win='' got=
   [ -n "${RUNNER_TEMP:-}" ] || return 0
   d=$RUNNER_TEMP
   case "$d" in *\\*|[A-Za-z]:*) win=1; d=${d//\\//} ;; esac
