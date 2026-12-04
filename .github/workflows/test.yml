@@ -25,6 +25,23 @@ jobs:
       - run: scripts/test-rust-cache.sh
       - run: shellcheck scripts/*.sh
 
+  rust-cache-suite:
+    # rust-cache.sh runs in Git Bash on Windows hosts too. On windows-latest the suite also checks it against
+    # Git Bash's own cygpath and /proc winpid; elsewhere fakes stand in. ubuntu runs the suite in the pins job above.
+    name: The rust-cache suite on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: scripts/test-rust-cache.sh
+
   actions:
     name: The actions on ${{ matrix.os }}
     strategy:

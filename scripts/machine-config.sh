@@ -13,7 +13,7 @@
 # is on two lines the first one with a value wins. A name the environment already has is left alone, EMPTY TOO, so an explicit
 # variable, an action input and `FF_COMPILE_CACHE_URL=` (the way to opt out of the shared cache) win over the file. A missing
 # or unreadable file is silent and means no machine config. On Git Bash RUNNER_TEMP is a Windows path
-# (V:\ffw\_work\_temp): cygpath -u converts it, else the backslashes become slashes (which bash on Windows opens as they are).
+# (V:\ffw\_work\_temp): cygpath -u converts it (RUST_CACHE_CYGPATH names it, for the tests), else the backslashes become slashes (which bash on Windows opens as they are).
 #
 # Plain bash and POSIX tools. Prints one line when it took something.
 ff_machine_config() {
@@ -21,7 +21,7 @@ ff_machine_config() {
   [ -n "${RUNNER_TEMP:-}" ] || return 0
   d=$RUNNER_TEMP
   case "$d" in
-    *\\*|[A-Za-z]:*) if command -v cygpath >/dev/null 2>&1; then d=$(cygpath -u "$d" 2>/dev/null) || d=$RUNNER_TEMP; fi; d=${d//\\//} ;;
+    *\\*|[A-Za-z]:*) if command -v "${RUST_CACHE_CYGPATH:-cygpath}" >/dev/null 2>&1; then d=$("${RUST_CACHE_CYGPATH:-cygpath}" -u "$d" 2>/dev/null) || d=$RUNNER_TEMP; fi; d=${d//\\//} ;;
   esac
   while [ "${d%/}" != "$d" ] && [ -n "${d%/}" ]; do d=${d%/}; done
   case "$d" in */*) d=${d%/*} ;; *) return 0 ;; esac
