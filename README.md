@@ -83,7 +83,7 @@ own crates are never cached. Keep the build's `CARGO_*` environment equal to the
 ### Which cache a job uses
 
 The cache address picks the route, the same way for `rust-cache` and `workspace` (`scripts/cache-route.sh`, tested by
-`scripts/test-cache-route.sh`). The address is the `server` input, else `FF_COMPILE_CACHE_URL`.
+`scripts/test-cache-route.sh`). The address is the `server` input, else `FF_COMPILE_CACHE_URL` (the runner's environment, else the machine's config file below).
 
 | Route | The address | What it means |
 |---|---|---|
@@ -102,9 +102,13 @@ its own loopback is `local` too, so `rust-cache` does nothing there: point it at
 **The machine's config file.** FF Factory's daemon keeps one file in each runner's work folder, `<work folder>/.ff-compile-cache.env`
 (the work folder is the parent of `RUNNER_TEMP`, so `V:\ffw\r1\_work` for a `RUNNER_TEMP` of `V:\ffw\r1\_work\_temp`), with
 `KEY=value` lines for `FF_COMPILE_CACHE_URL`, `FF_COMPILE_CACHE_DIR`, `FF_COMPILE_CACHE_GB`, `FF_SCCACHE` and `FF_SCCACHE_PORT`.
-Both steps read it first, so a change applies to the next job and nothing on the runner is restarted. It is parsed, never sourced:
-only those five names are taken, a value is text (a `$(...)` in it is not run), and a name the runner's environment already has
-is left alone, so an explicit variable or an action input wins. On Git Bash the Windows `RUNNER_TEMP` is converted with
+`rust-cache` and `workspace` both read it first (`scripts/machine-config.sh`), so they see the same address and pick the same
+route, a change applies to the next job, and nothing on the runner is restarted. It is parsed, never sourced: only those five
+names are taken. A value is taken literally: no quote stripping (`"x"` keeps its quotes), a `$(...)` in it is text and is not
+run. A line with no value, a value with a control character (a tab or a stray CR as much as a line break) and any line that is
+not exactly `NAME=value` (spaces around the `=`, a comment, `export`) are skipped. If a name is on two lines, the first one
+with a value wins. A name the runner's environment already has is left alone, empty too, so an explicit variable, an action
+input and `FF_COMPILE_CACHE_URL=` (the way to opt out of the shared cache) win over the file. On Git Bash the Windows `RUNNER_TEMP` is converted with
 `cygpath -u` (else its backslashes become slashes). A missing or unreadable file is silent and means no machine config.
 
 - **FFBox runners do nothing.** Their address is a localhost one (route `local`), so they keep using the host's folder

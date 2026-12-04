@@ -663,6 +663,33 @@ check "a file with Windows line ends (CRLF) is read the same" "$(run PATH="$tmp/
 printf 'FF_COMPILE_CACHE_DIR=%s\nFF_SCCACHE=%s' "$tmp/c" "$tmp/mine" > "$MCF"
 check "  and one with no final newline" "$(run PATH="$tmp/binc:/usr/bin:/bin" >/dev/null; genv RUSTC_WRAPPER) $(genv SCCACHE_DIR)" "$tmp/mine $tmp/c"
 
+mcf "FF_COMPILE_CACHE_URL=$S" "FF_COMPILE_CACHE_DIR=$tmp/c" "FF_SCCACHE=$tmp/mine" "FF_SCCACHE_PORT=4414"
+run PATH="$tmp/binc:/usr/bin:/bin" FF_COMPILE_CACHE_URL= HEALTH=1 >/dev/null
+check "an explicit EMPTY address (the opt-out) beats the file: no probe, no address; the rest still from the file" "$(exists "$tmp/curl.log") $(genv SCCACHE_DIR) $(genv SCCACHE_SERVER_PORT)" "no $tmp/c 4414"
+check "  and the job log does not name it" "$(count 'machine compile-cache config from .*FF_COMPILE_CACHE_URL' "$tmp/log")" 0
+run PATH="$tmp/binc:/usr/bin:/bin" FF_COMPILE_CACHE_DIR= FF_SCCACHE_PORT= HEALTH=1 >/dev/null
+check "an explicit empty folder and port beat the file too: no local folder taken from it" "$(genv SCCACHE_DIR | sed 's/.*job-cache$/job/;s/.*\/c$/FILE/') $(count 'machine compile-cache config from .*FF_COMPILE_CACHE_DIR' "$tmp/log") $(count 'machine compile-cache config from .*FF_SCCACHE_PORT' "$tmp/log")" " 0 0"
+
+printf 'FF_COMPILE_CACHE_DIR=%s\tx\nFF_SCCACHE_PORT=44\0351\nFF_SCCACHE=%s\nFF_COMPILE_CACHE_GB=1\r2\n' "$tmp/c" "$tmp/mine" > "$MCF"
+run PATH="$tmp/binc:/usr/bin:/bin" >/dev/null
+check "a value with a control character (a tab, an escape, a CR inside) is skipped whole; the clean line is still taken, and no folder came of it" "$(count 'machine compile-cache config from .*: FF_SCCACHE$' "$tmp/log") $(genv SCCACHE_DIR)" "1 "
+
+mcf "FF_COMPILE_CACHE_DIR=$tmp/first" "FF_COMPILE_CACHE_DIR=$tmp/second" "FF_SCCACHE=$tmp/mine"
+check "a name on two lines: the first wins" "$(run PATH="$tmp/binc:/usr/bin:/bin" >/dev/null; genv SCCACHE_DIR)" "$tmp/first"
+mcf "FF_COMPILE_CACHE_DIR=" "FF_COMPILE_CACHE_DIR=$tmp/second" "FF_SCCACHE=$tmp/mine"
+check "  the first one WITH a value (an empty line takes nothing)" "$(run PATH="$tmp/binc:/usr/bin:/bin" >/dev/null; genv SCCACHE_DIR)" "$tmp/second"
+mcf "FF_COMPILE_CACHE_DIR=\"$tmp/q\"" "FF_SCCACHE=$tmp/mine"
+check "quotes are not stripped: the value is taken literally, quote characters included" "$(run PATH="$tmp/binc:/usr/bin:/bin" >/dev/null; genv SCCACHE_DIR)" "\"$tmp/q\""
+mcf "FF_COMPILE_CACHE_DIR = $tmp/c" "  FF_SCCACHE=$tmp/mine"
+check "spaces around the = or before the name: no such name, nothing taken" "$(run PATH="$tmp/binc:/usr/bin:/bin" >/dev/null; count 'machine compile-cache' "$tmp/log")" 0
+
+# GITHUB_ENV is written line by line: a value from the environment with a control character must not reach it either.
+mcf "FF_SCCACHE=$tmp/mine"
+run PATH="$tmp/binc:/usr/bin:/bin" "${PUSH[@]}" FF_COMPILE_CACHE_DIR="$tmp/c"$'\r'"FF_X=1" HEALTH=1 >/dev/null
+check "a folder with a CR from the environment: nothing carrying it in GITHUB_ENV" "$(grep -c "$(printf '\r')" "$tmp/genv" || true)" 0
+run PATH="$tmp/binc:/usr/bin:/bin" "${PUSH[@]}" SERVER="http://192.168.51.250:8791"$'\t'"x" HEALTH=1 >/dev/null
+check "an address with a tab: not written to GITHUB_ENV as the upload server" "$(genv FF_RUST_CACHE_SERVER)|$(grep -c "$(printf '\t')" "$tmp/genv" || true)" "|0"
+
 nomcf
 check "no file: silent, nothing set (no sccache here, as before)" "$(run PATH="$tmp/binc:/usr/bin:/bin") $(count 'machine compile-cache' "$tmp/log") $(count '^::' "$tmp/log") $(wc -l < "$tmp/genv" | tr -d ' ')" "0 0 0 0"
 mkdir "$MCF"

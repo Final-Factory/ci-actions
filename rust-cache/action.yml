@@ -14,7 +14,7 @@ inputs:
     description: "start (before the first cargo step) or stop (at the end, always with `if: always()`): print the cache's hits and misses, stop the sccache this job started and, on a push to main, upload the job's new cache entries to the shared server and copy them into the machine's cache folder."
     required: true
   server:
-    description: "The cache address, http://host:port. Empty: FF_COMPILE_CACHE_URL, from the runner's environment or the machine's config file (`.ff-compile-cache.env` in the runner's work folder, which FF Factory's daemon writes); neither: no shared cache. A localhost address (or none on an FFBox runner) means the host's folder cache: nothing to do here."
+    description: "The cache address, http://host:port. Empty: FF_COMPILE_CACHE_URL, from the runner's environment or the machine's config file (`.ff-compile-cache.env` in the runner's work folder, which FF Factory's daemon writes: plain `NAME=value` lines, the first of a name wins, values are literal with no quote stripping; an empty variable in the environment beats it); neither: no shared cache. A localhost address (or none on an FFBox runner) means the host's folder cache: nothing to do here."
     default: ''
   local-dir:
     description: "start: the local cache folder. Empty: FF_COMPILE_CACHE_DIR (environment or the machine's config file); neither: no local cache."

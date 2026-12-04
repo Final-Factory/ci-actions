@@ -84,6 +84,34 @@ run VERB=restore SCOPE=s FFGHR_GIT_MIRROR= REF_NAME=main SERVER=http://127.0.0.1
 check "a localhost address off FFBox (no mirror variable): nothing, as ever" "$(out ffbox) [$(args)]" "false []"
 check "the caller's mistakes still fail first" "$(run VERB=keep SCOPE=s FFGHR_GIT_MIRROR=$M SERVER=http://192.168.51.250:8791)" 2
 
+echo "the machine's config file (w7864): workspace and rust-cache pick the same route from it"
+# RUNNER_TEMP is <work folder>/_temp; the daemon's file is in the work folder. A fake curl logs the probe rust-cache makes of
+# a network address; a localhost address is never probed.
+mkdir -p "$tmp/work/_temp" "$tmp/fbin"
+# shellcheck disable=SC2016  # the fake script expands its own variables
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "${!#}" >> "$TMPD/curl.log"\nexit 7\n' > "$tmp/fbin/curl"; chmod +x "$tmp/fbin/curl"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp/fbin/sccache"; chmod +x "$tmp/fbin/sccache"   # rust-cache stops early without one
+F=$tmp/work/.ff-compile-cache.env
+unset FF_COMPILE_CACHE_URL FF_COMPILE_CACHE_DIR FF_COMPILE_CACHE_GB FF_SCCACHE FF_SCCACHE_PORT   # the machine running the tests
+both() {   # env assignments... ; workspace's ffbox output and the address rust-cache probed ("-" none)
+  rm -f "$tmp/curl.log"; : > "$tmp/genv"
+  run VERB=restore SCOPE=s FFGHR_GIT_MIRROR=$M REF_NAME=main RUNNER_TEMP="$tmp/work/_temp" "$@" >/dev/null
+  env TMPD="$tmp" GITHUB_ENV="$tmp/genv" RUNNER_TEMP="$tmp/work/_temp" FFGHR_GIT_MIRROR=$M VERB=start GITHUB_REPOSITORY=o/r PATH="$tmp/fbin:/usr/bin:/bin" "$@" \
+      "$here/rust-cache.sh" > "$tmp/rc.log" 2>&1
+  printf '%s %s' "$(out ffbox)" "$(head -n 1 "$tmp/curl.log" 2>/dev/null || echo -)"
+}
+printf 'FF_COMPILE_CACHE_URL=http://192.168.51.250:8791\nFF_COMPILE_CACHE_DIR=%s\n' "$tmp/c" > "$F"
+check "a network address only in the file: lan for both (workspace: ffbox=false; rust-cache probes it)" "$(both 2>/dev/null)" "false http://192.168.51.250:8791/v1/health"
+rm -f "$tmp/curl.log"
+printf 'FF_COMPILE_CACHE_URL=http://127.0.0.1:8791\nFF_COMPILE_CACHE_DIR=%s\n' "$tmp/c" > "$F"
+check "a localhost address only in the file: local for both (ffbox=true; no probe)" "$(both 2>/dev/null)" "true -"
+rm -f "$F"
+check "no file and no address: local for both (as before)" "$(both 2>/dev/null)" "true -"
+printf 'FF_COMPILE_CACHE_URL=http://192.168.51.250:8791\n' > "$F"
+check "an explicit empty address beats the file for both: local" "$(both FF_COMPILE_CACHE_URL= 2>/dev/null)" "true -"
+check "the environment's own address beats the file for both" "$(both FF_COMPILE_CACHE_URL=http://127.0.0.1:1 2>/dev/null)" "true -"
+rm -f "$F"
+
 echo "a failing image step never fails the job"
 # shellcheck disable=SC2016  # the fake script's own $1, written literally
 printf '#!/usr/bin/env bash\n[ "$1" = branch-key ] && { echo main; exit 0; }\nexit 1\n' > "$tmp/ws"
