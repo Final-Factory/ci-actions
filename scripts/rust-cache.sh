@@ -435,13 +435,16 @@ trim_files() {
 # shellcheck disable=SC2329  # called through in_fence
 sweep_files() {
   local n m
-  real_dir "$1" || return 0
-  cd -P -- "$rdir" 2>/dev/null || return 0
+  # It fails (and the folder is not used) unless it swept the folder it was given, by that physical path, and left no
+  # such entry behind (review w8297 round 4 S3: a folder swapped meanwhile was "swept" with nothing removed).
+  real_dir "$1" && [ "$rdir" = "$1" ] || return 1
+  cd -P -- "$rdir" 2>/dev/null && [ "$(pwd -P)" = "$1" ] || return 1
   n=$(find . -xdev -type f -links +1 -print -delete 2>/dev/null | wc -l | tr -d ' ')
   m=$(find . -xdev ! -type f ! -type d -print -delete 2>/dev/null | wc -l | tr -d ' ')
   put_tag .
   [ ! -d preprocessor ] || [ -L preprocessor ] || put_tag preprocessor
   printf '%s\n' "$(( ${n:-0} + ${m:-0} ))" > "$2"
+  [ "$(pwd -P)" = "$1" ] && [ -z "$(find . -xdev \( -type f -links +1 -o ! -type f ! -type d \) -print 2>/dev/null | head -n 1)" ]
 }
 # put_tag DIR: DIR/CACHEDIR.TAG as sccache writes it (its disk cache's and its preprocessor cache's), unless it is so
 # already: written to a new temp file beside it (mktemp: O_EXCL, never through a link), then renamed over the old name,
@@ -462,7 +465,7 @@ sctag=$(printf 'Signature: 8a477f597d28d172789f06886806bc55\n#\n# This file is a
 case "$VERB" in
   _copy) copy_files "$@"; exit 0 ;;
   _trim) trim_files "$@"; exit 0 ;;
-  _sweep) sweep_files "$@"; exit 0 ;;
+  _sweep) sweep_files "$@"; exit ;;
   _mkdir) mkdir -- "$1" 2>/dev/null; exit 0 ;;
 esac
 
@@ -736,7 +739,8 @@ breaker_trip() {
   while [ "$n" -lt 3 ]; do
     n=$((n + 1))
     run_limited "$callsecs" "$scc" --stop-server >/dev/null 2>&1
-    [ -z "$srv_dir" ] || sweep_mach "$srv_dir" >/dev/null 2>&1
+    # a sweep that did not finish: the server starts again on the job's own folder, not the machine's (review w8297 round 4)
+    [ -z "$srv_dir" ] || sweep_mach "$srv_dir" >/dev/null 2>&1 || { srv_dir=''; srvfence=(); }
     start_server >/dev/null 2>&1
     # A client that found the server gone in that gap started one of its own, with the WebDAV settings.
     who_json || continue
