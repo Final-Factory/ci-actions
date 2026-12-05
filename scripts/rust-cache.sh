@@ -164,7 +164,7 @@ ff_machine_config
 tmpd=${RUNNER_TEMP:-${TMPDIR:-/tmp}}
 
 case "${VERB:-}" in
-  start|stop|_copy|_trim|_sweep) ;;
+  start|stop|_copy|_trim|_sweep|_mkdir) ;;
   *) echo "::error::rust-cache: verb must be start or stop, not '${VERB:-}'"; exit 2 ;;
 esac
 
@@ -463,6 +463,7 @@ case "$VERB" in
   _copy) copy_files "$@"; exit 0 ;;
   _trim) trim_files "$@"; exit 0 ;;
   _sweep) sweep_files "$@"; exit 0 ;;
+  _mkdir) mkdir -- "$1" 2>/dev/null; exit 0 ;;
 esac
 
 # ---- the fence (w8297) ---------------------------------------------------------------------------
@@ -559,15 +560,19 @@ fence_holds() {
   if [ ! -f "$in" ] || [ "$rc" -ne 0 ]; then rm -f "$in"; fence_why="the fence did not run (exit $rc)"; return 1; fi
   rm -f "$in"
 }
-# phys_dir DIR: DIR's physical path in $pdir, only when DIR itself is no link: its parent's physical path and its own
-# name. fence_build takes that path as its exact folder and does not resolve it again: a link swapped in for DIR later
+# phys_dir DIR: DIR's physical path in $pdir, only when neither DIR nor the folder that holds it is a link: its
+# grandparent's physical path and the two names (review w8297 round 3 B1: a link swapped in for the folder above, which
+# a macOS worker may write under sharedLock off or warn, would have moved the whole job to a folder of the worker's
+# choosing; the grandparent, FF Factory's root, no worker can write). fence_build takes that path as its exact folder and does not resolve it again: a link swapped in for DIR later
 # leads where no fence reaches (see "the fence" above); one swapped in before is refused here.
 pdir=
 phys_dir() {
-  local d b pp rp
+  local d b pp rp gp
   d=$(dirname -- "$1") b=$(basename -- "$1")
+  gp=$(cd -P -- "$(dirname -- "$d")" 2>/dev/null && pwd -P) || return 1
   pp=$(cd -P -- "$d" 2>/dev/null && pwd -P) || return 1
   rp=$(cd -P -- "$1" 2>/dev/null && pwd -P) || return 1
+  [ "$pp" = / ] || [ "$pp" = "${gp%/}/$(basename -- "$d")" ] || return 1
   [ "$rp" = "${pp%/}/$b" ] || return 1
   pdir=$rp
 }
@@ -698,12 +703,14 @@ srv_dir='' srv_cap='' srvfence=() sweepfence=() sweepfwd=
 # sweep_mach DIR: sweep_files on the machine's folder DIR in the narrow fence (before the server starts, and before
 # breaker_trip starts it again: a link moved in since is gone before it runs).
 sweep_mach() {
-  local n=0
+  local n=0 rc
   fence=(${sweepfence[@]+"${sweepfence[@]}"})
   printf '0\n' > "$sweepfwd/sweep.count"
   in_fence "$callsecs" _sweep "$1" "$sweepfwd/sweep.count" 2>/dev/null
+  rc=$?
   read -r n < "$sweepfwd/sweep.count" 2>/dev/null; rm -f "$sweepfwd/sweep.count"
   [ "${n:-0}" = 0 ] || warn "removed $n link(s) (a hard link, a symbolic link) or other non-file(s) from the machine's compile cache folder (w8297)"
+  return "$rc"
 }
 # shellcheck disable=SC2329  # called by start and breaker_trip
 start_server() {
@@ -877,18 +884,21 @@ if [ "$remote" = 1 ] && [ "$write" = 1 ]; then
   fi
 fi
 
-# mkdir_in DIR: makes DIR when it is missing. With a fence (Linux, macOS), from inside the folder that holds it, entered
-# by the physical path it had a moment before, and only when that is still its physical path: a link swapped in for it
-# (or for a folder above it) meanwhile leads this mkdir nowhere (review w8297 S6). The folders above it it makes as
-# mkdir -p does, which no fenced worker can write.
+# mkdir_in DIR: makes DIR when it is missing. With a fence (Linux, macOS) the last folder is made inside a fence that may
+# write only the folder that holds it, by the physical path phys_dir gave it (that folder and its parent no link): a link
+# swapped in for that folder meanwhile leads the mkdir nowhere, as for the server (review w8297 S6, round 3 B1: an
+# unfenced mkdir there made <X>/sccache wherever a swapped link led). The folders above it, which no fenced worker can
+# write, mkdir -p makes.
 mkdir_in() {
-  local d b pp
+  local d
   [ ! -d "$1" ] || [ -L "$1" ] || return 0
   [ "$fence_os" != none ] || { mkdir -p "$1" 2>/dev/null; return; }
-  d=$(dirname -- "$1") b=$(basename -- "$1")
-  mkdir -p "$d" 2>/dev/null && [ ! -L "$d" ] || return 1
-  pp=$(cd -P -- "$d" 2>/dev/null && pwd -P) || return 1
-  ( cd -P -- "$pp" 2>/dev/null && [ "$(pwd -P)" = "$pp" ] && { mkdir -- "$b" 2>/dev/null || [ -d "$b" ]; } )
+  d=$(dirname -- "$1")
+  mkdir -p "$d" 2>/dev/null && phys_dir "$d" || return 1
+  d=$pdir
+  fence_build "$d" "$d" && fence_holds "$d" "$(dirname -- "$d")" || return 1
+  in_fence "$callsecs" _mkdir "$d/$(basename -- "$1")" 2>/dev/null
+  [ -d "$1" ] && [ ! -L "$1" ]
 }
 # The local cache. `mach` is the machine's folder, which every job but a main push reads and writes directly
 # (w8290). A main push reads a fresh folder of its own instead, copied into `mach` at stop (see the header):
@@ -920,13 +930,16 @@ if [ -n "$mach" ] && [ "$fence_os" != none ]; then
     dcache=$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || dcache=
   fi
   tdir=${CARGO_TARGET_DIR:-}; case "$tdir" in /*) ;; *) tdir= ;; esac
+  # one not made yet would get no grant, and the fenced compilers could not write it (review w8297 round 3)
+  [ -z "$tdir" ] || [ -e "$tdir" ] || mkdir -p "$tdir" 2>/dev/null
   mup=$(dirname -- "$mach")
   if fence_dir && sweepfwd=$fwd && fence_build "$mach" "$fwd" && fence_holds "$fwd" "$mup" && sweepfence=("${fence[@]}") \
     && fence_build "$mach" "$tmpd" "${TMPDIR:-}" "${GITHUB_WORKSPACE:-}" "$tdir" "$dtemp" "$dcache" && fence_holds "$tmpd" "$mup"; then
     srvfence=("${fence[@]}")
     # The server may not write the tag (the sweep wrote it as it wants it): on macOS, where a rule can name one file.
     [ "$fence_os" != seatbelt ] || srvfence[2]="${srvfence[2]}(deny file-write* (literal \"$mach/CACHEDIR.TAG\") (literal \"$mach/preprocessor/CACHEDIR.TAG\"))"
-    sweep_mach "$mach"
+    # a sweep that did not finish (its time limit) leaves the folder unused (review w8297 round 3)
+    sweep_mach "$mach" || { warn "not using the machine's compile cache folder '$mach': its sweep did not finish (w8297)"; mach=; }
   else
     warn "not using the machine's compile cache folder '$mach': its write fence ${fence_why:-failed} (w8297)"; mach=
   fi

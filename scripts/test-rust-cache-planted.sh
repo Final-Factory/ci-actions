@@ -181,6 +181,39 @@ check "the builds went through" "$(cat "$T"/leg1[1-4].out | grep -c 'BUILD FAILE
 check "the bait in each job's temp folder is as it was (its link, its hard-linked pair)" "$bok" "$bn"
 [ "$bok" = "$bn" ] || for j in 11 12 13 14; do echo "    rt-$j:"; bstate "$T/rt-$j/bait" | sed 's/^/      /'; done
 
+echo "the folder that holds the machine's folder swapped atomically for a link, racing the start and stop steps (review w8297 round 3 B1)"
+# A macOS worker may write <root>/cache under sharedLock off or warn: swapped for a link to a folder of its choosing
+# while a job starts, it must not move the job there (its mkdir, fence, sweep, server or trim). The machine folder here
+# is $T/pc/sccache; the link leads to $V/x, which holds a folder named sccache with bait (a hard-linked pair, a symbolic
+# link), and then to $V/y, which holds none (the start step's mkdir). 40 start and stop steps each, no builds.
+pjob() { jenv "$1" pull_request refs/pull/7/merge; export FF_COMPILE_CACHE_DIR=$T/pc/sccache; jstart; jstop; }
+pleg() {   # pleg TARGET MAKE: MAKE 1 makes the machine folder first (else the start step makes it); prints the jobs' output
+  local i
+  rm -f "$T/race.stop"
+  "$py3" -I "$here/swap-racer.py" "$T/pc" "$1" "$T/race.stop" > "$T/racer.out" 2>&1 & rpid=$!
+  for i in $(seq 1 40); do
+    [ "$2" = 0 ] || [ -L "$T/pc" ] || mkdir -p "$T/pc/sccache" 2>/dev/null
+    ( pjob "p$i" ) 2>&1
+  done
+  touch "$T/race.stop"; wait "$rpid" 2>/dev/null; rpid=
+}
+py3=$(command -v python3)
+victims; rm -rf "$T/pc" "$T/pc.swap-link"; mkdir -p "$T/pc/sccache"; bait "$V/x/sccache"; bxb=$(bstate "$V/x/sccache")
+pleg "$V/x" 1 > "$T/legp1.out"
+if grep -q 'no atomic swap here' "$T/racer.out"; then
+  echo "  skip: no atomic swap on this host"
+else
+  check "  the racer swapped" "$([ "$(sed -n 's/^swaps //p' "$T/racer.out")" -gt 0 ] 2>/dev/null && echo yes)" yes
+  check "the bait in the folder the link led to is as it was, and no tag was written there" "$(bstate "$V/x/sccache") $([ -e "$V/x/sccache/CACHEDIR.TAG" ] && echo tag || echo none)" "$bxb none"
+  check "  nothing else was written there" "$(find "$V/x" | wc -l | tr -d ' ')" 5
+  rm -rf "$T/pc" "$T/pc.swap-link"; mkdir -p "$T/pc" "$V/y"
+  pleg "$V/y" 0 > "$T/legp2.out"
+  check "the start step's mkdir made no folder where the link led" "$(find "$V/y" | wc -l | tr -d ' ')" 1
+  # the swaps over (most racing starts refuse the folder, measured), a start makes it and uses it
+  ( pjob p99 ) > "$T/legp3.out" 2>&1
+  check "  with no race, a start makes the machine folder and its server uses it" "$([ -d "$T/pc/sccache" ] && [ ! -L "$T/pc" ] && echo yes) $(grep -c 'its server in a write fence (w8297)' "$T/legp3.out")" "yes 1"
+fi
+
 echo "control: the same plants with sccache started as before w8297 (no fence), so the test can fail"
 victims; fresh_mach; ln -s "$V/tag" "$T/mach/CACHEDIR.TAG"; plant_dirs
 mkdir -p "$T/ws/o"
