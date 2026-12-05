@@ -4,8 +4,8 @@ description: >
   network, the shared compile cache server. The route is picked by the cache address: a localhost one
   (FFBox runners are given one) is the host's folder cache, whose workspace entry already holds the warm
   target directory, so this does nothing there; a network address is the shared server; none is the local
-  disk alone. Everyone reads; only a push to main writes: sccache itself only ever reads the shared server,
-  and `stop` uploads the entries the push's own build added, from a folder of the job's own that holds nothing a
+  disk alone. Every job reads and writes the machine's cache folder (w8290), and `stop` holds it to local-gb; only a
+  push to main writes the shared server: sccache itself only ever reads it, and `stop` uploads the entries the push's own build added, from a folder of the job's own that holds nothing a
   pull request wrote, then copies them into the machine's cache folder (the job needs `permissions: id-token:
   write` on that push). A machine with neither a cache folder nor a reachable server builds as it always did.
   Never fails a job for a cache.

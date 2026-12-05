@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # test-rust-cache.sh -- rust-cache.sh against a fake sccache and a fake curl. Offline.
 set -uo pipefail
+# Git Bash's `ln -s` copies by default, which plants no link and tests nothing (ci-actions#8's first Windows run): make it a
+# real Windows link, or fail, so the link tests below test the guards there too (GitHub's Windows runners may make them).
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) export MSYS="${MSYS:+$MSYS }winsymlinks:nativestrict" ;; esac
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d); lpid=; trap '[ -z "$lpid" ] || kill "$lpid" 2>/dev/null; killbrk; rm -rf "$tmp"' EXIT
 pass=0 fail=0
 check() { if [ "$2" = "$3" ]; then pass=$((pass + 1)); echo "  ok   $1"; else fail=$((fail + 1)); echo "  FAIL $1: got [$2], want [$3]"; fi; }
+# the link tests need a real link: say so once, as a check, where `ln -s` makes none
+mkdir -p "$tmp/lnk-t"; ln -s "$tmp/lnk-t" "$tmp/lnk-l" 2>/dev/null; if [ -L "$tmp/lnk-l" ]; then lnk=yes; else lnk=no; fi; rm -f "$tmp/lnk-l"; rmdir "$tmp/lnk-t"
+check "ln -s makes a real link here (the link tests rest on it)" "$lnk" yes
 
 mkdir -p "$tmp/bin" "$tmp/binc"
 # The fake sccache logs its arguments and keeps one bit of state, whether a server is up (scc.up). --start-server
@@ -65,7 +71,8 @@ printf '#!/usr/bin/env bash\necho Linux\n' > "$tmp/binl/uname"; chmod +x "$tmp/b
 printf '#!/usr/bin/env bash\necho "$*" >> "$TMPD/taskkill.log"\n' > "$tmp/bin/taskkill"; chmod +x "$tmp/bin/taskkill"
 # A cp that is killed half way: it has written part of the file, and then does not finish.
 # shellcheck disable=SC2016  # the fake script expands its own variables
-printf '#!/usr/bin/env bash\nprintf part > "${@: -1}"\nexec sleep 4\n' > "$tmp/bincp/cp"; chmod +x "$tmp/bincp/cp"
+# the copy writes each entry with `cat -- FILE`: this one writes part of it and hangs (any other cat is the real one)
+printf '#!/usr/bin/env bash\nif [ "$1" = -- ]; then printf part; exec sleep 4; fi\nexec /bin/cat "$@"\n' > "$tmp/bincp/cat"; chmod +x "$tmp/bincp/cat"
 # shellcheck disable=SC2016  # the fake script expands $2 itself
 printf '#!/usr/bin/env bash\necho "W:$2"\n' > "$tmp/bincyg/cygpath"; chmod +x "$tmp/bincyg/cygpath"
 # The fake curl logs its arguments, and its stdin when told to read a config from it; the answer comes from
@@ -210,12 +217,12 @@ check "one curl, the probe, 1 s to connect, 2 s in all, no retry" "$(cat "$tmp/c
   "-fs --connect-timeout 1 --max-time 2 $S/v1/health"
 check "local only: no multi-level settings (a one-entry chain is the plain setting)" "$(count MULTILEVEL "$tmp/genv")" 0
 check "the local folder exists" "$([ -d "$tmp/c" ] && echo yes)" yes
-check "the summary: no shared cache" "$(grep '^rust-cache: sccache is on' "$tmp/log")" "rust-cache: sccache is on: local $tmp/c (READ_ONLY), shared none"
-check "read-only on a pull request" "$(genv SCCACHE_LOCAL_RW_MODE)" READ_ONLY
+check "the summary: no shared cache" "$(grep '^rust-cache: sccache is on' "$tmp/log")" "rust-cache: sccache is on: local $tmp/c (READ_WRITE), shared none"
+check "a pull request writes the machine's folder (w8290)" "$(genv SCCACHE_LOCAL_RW_MODE)" READ_WRITE
 check "no remote settings" "$(count WEBDAV "$tmp/genv")" 0
 check "the server is started and its wrapper set" "$(genv RUSTC_WRAPPER)" "$tmp/bin/sccache"
 check "the server was started with the settings" "$(grep -c '^SCCACHE_DIR=' "$tmp/scc.env")" 1
-check "the machine's folder is read with a limit it never reaches: sccache trims to its limit at first read even read-only" "$(genv SCCACHE_CACHE_SIZE) $(senv SCCACHE_CACHE_SIZE)" "1000000G 1000000G"
+check "the machine's folder is written, its server never evicts, and stop holds it to the machine's cap (w8290, review D1/D2)" "$(genv SCCACHE_CACHE_SIZE) $(senv SCCACHE_CACHE_SIZE) $(genv FF_RUST_CACHE_TRIM) $(genv FF_RUST_CACHE_GB)" "1000000G 1000000G $tmp/c 10"
 
 HEALTHLINE="-fs --connect-timeout 1 --max-time 2 $S/v1/health"
 CHECKLINE="-s -o /dev/null -w %{http_code} --connect-timeout 1 --max-time 3 $S/cache/Final-Factory_ffu/.sccache_check"
@@ -232,7 +239,7 @@ run "${PUSH[@]}" FF_COMPILE_CACHE_DIR="$tmp/c" FF_COMPILE_CACHE_GB=25 LOCAL_GB=3
 check "local-gb input beats FF_COMPILE_CACHE_GB" "$(genv SCCACHE_CACHE_SIZE)" 3G
 check "no server at all: the same folder of its own, copied to the machine's at stop" "$(genv SCCACHE_DIR) $(genv FF_RUST_CACHE_COPY_TO)" "$PRIV $tmp/c"
 run FF_COMPILE_CACHE_DIR="$tmp/c" LOCAL_GB=lots >/dev/null
-check "a bad local-gb: warned; a reader's limit is the same huge one" "$(genv SCCACHE_CACHE_SIZE) $(count '^::warning::' "$tmp/log")" "1000000G 1"
+check "a bad local-gb: warned; a pull request's limit is then 10 GB" "$(genv FF_RUST_CACHE_GB) $(count '^::warning::' "$tmp/log")" "10 1"
 for bad in lots 0 00 -3 1.5 1000000; do
   run "${PUSH[@]}" FF_COMPILE_CACHE_DIR="$tmp/c" LOCAL_GB="$bad" FF_COMPILE_CACHE_GB="$bad" >/dev/null
   check "local-gb '$bad' (a write job): 10G, warned" "$(genv SCCACHE_CACHE_SIZE) $(genv FF_RUST_CACHE_GB) $(count '^::warning::' "$tmp/log")" "10G 10 1"
@@ -394,10 +401,14 @@ check "  with none at all, it warns and exits 0" \
 rm -rf "$tmp/c"; mkdir -p "$tmp/c"; : > "$tmp/c/${K1:0:1}"     # a file where a folder is needed
 stoprun >/dev/null
 check "an entry that cannot be copied is counted, never fails the job" "$(grep '^rust-cache: copy to' "$tmp/log" | sed 's/, [0-9]* s$/, N s/') $(find "$tmp/c" -name '.sccachetmp*' | wc -l | tr -d ' ')" "rust-cache: copy to the machine's cache folder $tmp/c: copied 2, already there 0, failed 1, evicted 0, N s 0"
+rm -rf "$tmp/c" "$tmp/victim"; mkdir -p "$tmp/c" "$tmp/victim"; ln -s "$tmp/victim" "$tmp/c/${K1:0:1}"   # a worker's link where a folder is needed
+stoprun >/dev/null
+check "an entry whose folder is a link is counted failed, and nothing is written behind the link (review w8290 D3)" "$(grep '^rust-cache: copy to' "$tmp/log" | sed 's/, [0-9]* s$/, N s/') $(find "$tmp/victim" | wc -l | tr -d ' ')" "rust-cache: copy to the machine's cache folder $tmp/c: copied 2, already there 0, failed 1, evicted 0, N s 1"
+rm -rf "$tmp/c" "$tmp/victim"; mkdir -p "$tmp/c"
 rm -rf "$tmp/c"; mkdir -p "$tmp/c"
 check "a copy that takes too long is stopped at its limit: exits 0, says so" "$(stoprun RUST_CACHE_COPY_SECS=1 PATH="$tmp/bincp:$tmp/bin:/usr/bin:/bin") $(count 'time limit of 1 s' "$tmp/log")" "0 1"
-check "  the half-written copy is under a name sccache reads as no entry (.sccachetmp-<key>-<pid>), and no entry is there" \
-  "$(find "$tmp/c" -type f | sed "s|^$tmp/c/././||" | sed 's/-[0-9]*$//; s/^\(\.sccachetmp-\)[0-9a-f]\{64\}$/\1KEY/' | sort | uniq -c | tr -s ' ' | tr '\n' ';')" " 1 .sccachetmp-KEY;"
+check "  the half-written copy is under a name sccache reads as no entry (.sccachetmp-<key>-<pid>-<random>), and no entry is there" \
+  "$(find "$tmp/c" -type f | sed "s|^$tmp/c/././||" | sed 's/-[0-9]*-[0-9]*$//; s/^\(\.sccachetmp-\)[0-9a-f]\{64\}$/\1KEY/' | sort | uniq -c | tr -s ' ' | tr '\n' ';')" " 1 .sccachetmp-KEY;"
 sleep 4   # the fake cp that was killed ends
 mkdir -p "$tmp/c/${K1:0:1}/${K1:1:1}"; touch -t 202001010000 "$tmp/c/${K1:0:1}/${K1:1:1}/.sccachetmp-old-1"; touch "$tmp/c/${K1:0:1}/${K1:1:1}/.sccachetmp-new-2"
 stoprun >/dev/null
@@ -418,13 +429,49 @@ check "  under the limit: nothing more goes" "$(stoprun >/dev/null; grep -c 'evi
 
 echo "a job that did not write never uploads, copies or reads a folder a pull request cannot write"
 run SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" "${OIDCENV[@]}" >/dev/null
-check "a pull request reads the machine's folder, read-only" "$(genv SCCACHE_DIR) $(genv SCCACHE_LOCAL_RW_MODE) $(count COPY_TO "$tmp/genv") $(count FF_RUST_CACHE_UPLOAD "$tmp/genv")" "$tmp/c READ_ONLY 0 0"
-check "  with a limit it never reaches (sccache trims to its limit at first read, read-only too)" "$(genv SCCACHE_CACHE_SIZE) $(senv SCCACHE_CACHE_SIZE)" "1000000G 1000000G"
+check "a pull request reads and writes the machine's folder (w8290)" "$(genv SCCACHE_DIR) $(genv SCCACHE_LOCAL_RW_MODE) $(count COPY_TO "$tmp/genv") $(count FF_RUST_CACHE_UPLOAD "$tmp/genv")" "$tmp/c READ_WRITE 0 0"
+check "  its server never evicts there; stop trims it to the machine's cap" "$(genv SCCACHE_CACHE_SIZE) $(senv SCCACHE_CACHE_SIZE) $(genv FF_RUST_CACHE_TRIM) $(genv FF_RUST_CACHE_GB)" "1000000G 1000000G $tmp/c 10"
 entry "$(key ad9 8)" "$tmp/c"
 check "a pull request's stop: exits 0" "$(stoprun "${OIDCENV[@]}")" 0
 check "  no OIDC, no HEAD, no PUT: curl never ran; nothing copied" "$(exists "$tmp/curl.log") $(count 'copy to' "$tmp/log")" "no 0"
+check "  the folder held to 10 GB, nothing over it" "$(grep '^rust-cache: the machine' "$tmp/log" | sed 's/, [0-9]* s$/, N s/')" "rust-cache: the machine's cache folder $tmp/c held to 10 GB: evicted 0, N s"
+
+echo "a pull request: stop holds the machine's folder to local-gb and deletes nothing through a link (review w8290 D1/D2)"
+rm -rf "$tmp/c" "$tmp/victim"; mkdir -p "$tmp/c" "$tmp/victim"
+run SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" LOCAL_GB=1 >/dev/null
+KA=$(key a1a 1); KB=$(key b2b 2); KC=$(key c3c 3); KV=$(key d4d 4)
+for k in "$KA" "$KB" "$KC"; do entry "$k" "$tmp/c"; dd if=/dev/null of="$tmp/c/${k:0:1}/${k:1:1}/$k" bs=1 count=0 seek=419430400 2>/dev/null; done
+touch -t 202001010000 "$tmp/c/${KA:0:1}/${KA:1:1}/$KA"; touch -t 202101010000 "$tmp/c/${KB:0:1}/${KB:1:1}/$KB"; touch -t 202201010000 "$tmp/c/${KC:0:1}/${KC:1:1}/$KC"
+# a worker's link inside the folder, to a folder that looks like entries, older than any of them
+mkdir -p "$tmp/victim/${KV:1:1}"; dd if=/dev/null of="$tmp/victim/${KV:1:1}/$KV" bs=1 count=0 seek=419430400 2>/dev/null
+touch -t 201901010000 "$tmp/victim/${KV:1:1}/$KV"; ln -s "$tmp/victim" "$tmp/c/${KV:0:1}"
+check "exits 0" "$(stoprun)" 0
+check "the oldest entry in the folder goes, the others stay, and the file behind the link is not touched" "$(exists "$tmp/c/${KA:0:1}/${KA:1:1}/$KA") $(exists "$tmp/c/${KB:0:1}/${KB:1:1}/$KB") $(exists "$tmp/c/${KC:0:1}/${KC:1:1}/$KC") $(exists "$tmp/victim/${KV:1:1}/$KV")" "no yes yes yes"
+check "  it says how many" "$(grep '^rust-cache: the machine' "$tmp/log" | sed 's/, [0-9]* s$/, N s/')" "rust-cache: the machine's cache folder $tmp/c held to 1 GB: evicted 1, N s"
+rm -rf "$tmp/c" "$tmp/c2"; mkdir -p "$tmp/c2"; ln -s "$tmp/c2" "$tmp/c"
+run SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null
+check "a machine folder that is itself a link is not used, with a warning" "$(count "$tmp/c" "$tmp/genv") $(count 'is a link; not using it' "$tmp/log")" "0 1"
+rm -rf "$tmp/c" "$tmp/victim"; mkdir -p "$tmp/c" "$tmp/victim"
+run SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" LOCAL_GB=1 >/dev/null
+for k in "$KA" "$KB" "$KC"; do entry "$k" "$tmp/c"; dd if=/dev/null of="$tmp/c/${k:0:1}/${k:1:1}/$k" bs=1 count=0 seek=419430400 2>/dev/null; done
+touch -t 202001010000 "$tmp/c/${KA:0:1}/${KA:1:1}/$KA"; touch -t 202101010000 "$tmp/c/${KB:0:1}/${KB:1:1}/$KB"; touch -t 202201010000 "$tmp/c/${KC:0:1}/${KC:1:1}/$KC"
+# a file outside, and a worker's file in the folder whose name, after a newline, reads as an old entry line naming it
+dd if=/dev/null of="$tmp/victim/$KV" bs=1 count=0 seek=419430400 2>/dev/null
+nl="$tmp/c/${KB:0:1}/${KB:1:1}/z
+1 419430400 $tmp/victim/$KV"
+: > "$nl"; touch -t 201901010000 "$nl"
+check "a name with a newline in it names no file to delete (review w8290 D2): exits 0" "$(stoprun)" 0
+check "  the oldest entry goes, the file outside stays" "$(exists "$tmp/c/${KA:0:1}/${KA:1:1}/$KA") $(exists "$tmp/c/${KB:0:1}/${KB:1:1}/$KB") $(exists "$tmp/victim/$KV")" "no yes yes"
+rm -rf "$tmp/c" "$tmp/c2" "$tmp/victim"; mkdir -p "$tmp/c2"; ln -s "$tmp/c2" "$tmp/c"
+run SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c/" >/dev/null
+check "  a trailing slash does not hide the link (review w8290 D4)" "$(count "$tmp/c" "$tmp/genv") $(count 'is a link; not using it' "$tmp/log")" "0 1"
+# abspath (review w8290): a Windows path from Git Bash (RUNNER_TEMP, SCCACHE_DIR) is absolute; a relative one gets PWD
+eval "$(sed -n '/^abspath() {/,/^}/p' "$here/rust-cache.sh")"
+apath=; w=; for p in 'V:/ffw/_work/_temp/x.count' 'V:\ffw\_work\_temp\x.count' '/tmp/x' 'rel/x'; do abspath "$p"; w="${w}[${apath}]"; done
+check "abspath: V:/ and V:\\ paths and /paths stay as they are, a relative one is put under PWD" "$w" "[V:/ffw/_work/_temp/x.count][V:\\ffw\\_work\\_temp\\x.count][/tmp/x][$PWD/rel/x]"
+rm -f "$tmp/c"; rm -rf "$tmp/c2" "$tmp/victim"; mkdir -p "$tmp/c"
 run GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/feature SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" "${OIDCENV[@]}" >/dev/null
-check "a push to another branch reads the machine's folder read-only too" "$(genv SCCACHE_DIR) $(genv SCCACHE_LOCAL_RW_MODE)" "$tmp/c READ_ONLY"
+check "a push to another branch writes the machine's folder too" "$(genv SCCACHE_DIR) $(genv SCCACHE_LOCAL_RW_MODE)" "$tmp/c READ_WRITE"
 stoprun "${OIDCENV[@]}" >/dev/null
 check "  its stop: curl never ran" "$(exists "$tmp/curl.log")" no
 
@@ -432,7 +479,7 @@ echo "never a token unless it is a push to main"
 run SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" "${OIDCENV[@]}" >/dev/null
 check "pull request: only the two probes" "$(count . "$tmp/curl.log") $(count 'v1/token' "$tmp/curl.log")" "2 0"
 check "pull request: remote read-only" "$(senv SCCACHE_WEBDAV_RW_MODE)" READ_ONLY
-check "pull request: local read-only" "$(genv SCCACHE_LOCAL_RW_MODE)" READ_ONLY
+check "pull request: local read-write (w8290)" "$(genv SCCACHE_LOCAL_RW_MODE)" READ_WRITE
 run GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/feature SERVER=$S HEALTH=1 "${OIDCENV[@]}" >/dev/null
 check "push to another branch: only the probes" "$(count . "$tmp/curl.log")" 2
 run GITHUB_EVENT_NAME=schedule GITHUB_REF=refs/heads/main SERVER=$S HEALTH=1 "${OIDCENV[@]}" >/dev/null
@@ -440,7 +487,7 @@ check "a schedule on main: only the probes" "$(count . "$tmp/curl.log")" 2
 run GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/master SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" "${OIDCENV[@]}" >/dev/null
 check "a push to master (a repository whose default branch it is): no token asked for" "$(count . "$tmp/curl.log")" 2
 check "  the remote is read-only" "$(grep -c '^SCCACHE_WEBDAV_RW_MODE=READ_ONLY$' "$tmp/scc.env")" 1
-check "  and so is the local disk, the machine's folder" "$(genv SCCACHE_LOCAL_RW_MODE) $(genv SCCACHE_DIR)" "READ_ONLY $tmp/c"
+check "  while the local disk, the machine's folder, is written (w8290)" "$(genv SCCACHE_LOCAL_RW_MODE) $(genv SCCACHE_DIR)" "READ_WRITE $tmp/c"
 run GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main DEFAULT_BRANCH=develop SERVER=$S HEALTH=1 "${OIDCENV[@]}" >/dev/null
 check "main is the one ref that writes, whatever the repository's default branch" "$(genv FF_RUST_CACHE_UPLOAD)" 1
 
@@ -480,6 +527,7 @@ check "in 4300..4799" "$([ "$p1" -ge 4300 ] && [ "$p1" -le 4799 ] && [ "$p2" -ge
 run FF_COMPILE_CACHE_DIR="$tmp/c" RUNNER_NAME=r1 >/dev/null
 check "set by the runner's name: the same name, the same port" "$(genv SCCACHE_SERVER_PORT)" "$p1"
 check "idles out after 30 minutes" "$(genv SCCACHE_IDLE_TIMEOUT)" 1800
+check "a server that dies mid-build does not fail it: the client compiles locally (w8290)" "$(genv SCCACHE_IGNORE_SERVER_IO_ERROR)" 1
 check "error log under the runner's temp folder" "$(genv SCCACHE_ERROR_LOG)" "$tmp/rt/sccache-error.log"
 check "the server is started, and no server is stopped first: whatever answers on the port is not this job's" "$(tr '\n' ' ' < "$tmp/scc.log" | sed 's/ $//')" "--start-server"
 
