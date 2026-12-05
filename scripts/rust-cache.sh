@@ -24,7 +24,7 @@
 #
 # Nothing a pull request leaves in the machine folder is uploaded. Pull request code runs as the same user on
 # the same runner, and every job writes the machine's cache folder (FF_COMPILE_CACHE_DIR) directly, READ_WRITE,
-# held to the machine's cap (local-gb) by the stop step, which follows no link (trim_files). The accepted
+# held to the machine's cap (local-gb) by the stop step, which refuses links (trim_files). The accepted
 # risk (lothsahn, w8290): a tampered build can plant an entry that later builds on the machine reuse. A job that
 # writes the shared server (a push to main) therefore does not read it: its disk level is a fresh
 # folder of its own under RUNNER_TEMP, READ_WRITE, and `stop` uploads from that folder alone. (Processes of the
@@ -325,8 +325,9 @@ abspath() {
 
 # shellcheck disable=SC2329  # called from copy_files
 # into_sub REAL SUB [make]: cd into REAL/SUB (SUB is "<k0>/<k1>" or "preprocessor/<k0>/<k1>"), making each missing
-# folder with `make`, and only when every step is a real folder of REAL: a link there fails, so nothing is
-# written or deleted outside the folder through one.
+# folder with `make`, and only when every step is a real folder of REAL: a link there fails. A check, not a lock:
+# a worker that can write the folder (shared_lock off or warn) and swaps a link in and out while it runs can still redirect one (review w8290, measured: 10 in 16,595 with a k0 swapped
+# by renamex_np), as it can sccache's own writes and evictions; that is the shared_lock follow-up's, not this script's.
 into_sub() {
   local real=$1 sub=$2 make=${3:-} part rest=$2/ at=$1
   cd -P -- "$real" 2>/dev/null || return 1
@@ -343,7 +344,7 @@ into_sub() {
 # shellcheck disable=SC2329  # run through run_limited
 # copy_files SRC DST COUNTFILE GB: copy the cache entries of SRC (the job's private folder) into DST (the machine's
 # folder) where DST has none yet. Each is written from inside its <k0>/<k1> folder (into_sub) to a fresh
-# .sccachetmp-<key>-<pid>-<random> name opened only when no file or link is there (noclobber: review w8290 D3), a
+# .sccachetmp-<key>-<pid>-<random> name (random, and opened with noclobber, which refuses a regular file or a link to one there: review w8290 D3), a
 # name sccache never reads as an entry, and hard-linked to the key when whole: a copy that is killed leaves no half
 # entry under a key. Then DST is held to GB gigabytes (trim_files). "copied existed failed evicted" is kept in
 # COUNTFILE as it goes, as the run is under a time limit.
@@ -363,8 +364,9 @@ copy_files() {
     else
       t=.sccachetmp-$ekey-$$-$RANDOM$RANDOM
       # a hard link, not mv: link(2) never follows a link at the key's name and never replaces what is there, so a link a
-      # worker plants between the check above and here takes nothing outside (review w8290, measured with mv)
-      if (set -C; cat -- "$f" > "$t") 2>/dev/null && ln -n -- "$t" "$ekey" 2>/dev/null; then
+      # worker plants between the check above and here takes nothing outside (review w8290, measured with mv). -P links a
+      # link at the temp name itself, never the file it names (macOS ln follows one without it: review w8290, measured).
+      if (set -C; cat -- "$f" > "$t") 2>/dev/null && ln -n -P -- "$t" "$ekey" 2>/dev/null; then
         n=$((n + 1))
       else
         fl=$((fl + 1))
@@ -381,8 +383,9 @@ copy_files() {
 # trim_files DST COUNTFILE GB: hold DST to GB gigabytes, counting into the fourth number of COUNTFILE: stray temp files
 # over an hour old go, then the oldest entries by mtime until it is under. Only files where sccache keeps an entry are
 # listed (<k0>/<k1>/<64-hex key>, and preprocessor/<k0>/<k1>/<key>), by a find that follows no link, run from inside
-# DST; each is deleted from inside its own folder (into_sub), so a link a worker swaps in anywhere on the way never
-# takes a delete out of the folder (w8290: workers may write it under shared_lock off or warn; review w8290 D1/D2). A
+# DST; each is deleted from inside its own folder (into_sub), so a link that is in the folder never takes a delete out
+# of it (w8290: workers may write it under shared_lock off or warn; review w8290 D1/D2; into_sub says what a racing
+# swap still can). A
 # listed path holds no newline: no name of the layout can, and a line a newline split off holds no '/', so it is dropped.
 trim_files() {
   local dst=$1 cf=$2 gbcap=$3 n=0 ex=0 fl=0 ev=0 p lst capb total real
@@ -700,7 +703,7 @@ case "$gb" in ''|*[!0-9]*) gb=0 ;; *) [ "${#gb}" -le 6 ] && gb=$((10#$gb)) || gb
 # to trim (local-gb). The machine's folder is not: workers can write in it, and sccache's eviction, outside any fence,
 # deletes by the paths it indexed, through any link a worker swapped in after (review w8290 D1/D2, measured). So on
 # the machine's folder the server's cap is far above anything the folder reaches (it never evicts) and stop holds the
-# folder to local-gb with find, which follows no link (trim_files).
+# folder to local-gb with find, which refuses links (trim_files).
 mode=READ_WRITE
 cap="${gb}G"
 trim=

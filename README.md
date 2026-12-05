@@ -155,13 +155,19 @@ input and `FF_COMPILE_CACHE_URL=` (the way to opt out of the shared cache) win o
   120 seconds at most, never failing the job), so pull requests on this machine hit what the push built, and a machine
   that cannot reach the server (no upload) still builds its pull requests from a warm local cache. Each file is copied to
   `<k0>/<k1>/.sccachetmp-<key>-<pid>-<random>`, from inside that folder and only when every step to it is a real folder
-  (a link there counts the entry as failed), opened only when no file or link has that name, and hard-linked to the key when whole (a link never replaces
-  what is at the key, nor follows a link there), then the temp name is removed (sccache removes that prefix itself, and never reads it as an
+  (a link there counts the entry as failed), opened with noclobber under a random name, and hard-linked to the key when whole (`ln -n -P`: a link never
+  replaces what is at the key, nor follows a link at either name), then the temp name is removed (sccache removes that prefix itself, and never reads it as an
   entry), so a killed copy leaves no half entry under a key. Then the copy holds the machine folder to `local-gb`: stray temp
   files over an hour old go, then the oldest entries by modification time until it is under the limit. The trim lists
   only sccache's entry layout (`<k0>/<k1>/<64-hex key>` and `preprocessor/<k0>/<k1>/<key>`) with a `find` run from inside
-  the folder that follows no link, and deletes each file from inside its own folder, so no link and no name with a newline
-  in it takes a delete outside the folder. A `local-gb` of 0 or one that is not a number trims nothing.
+  the folder that follows no link, and deletes each file from inside its own folder, so no link in the folder and no name with a
+  newline in it takes a delete outside. These are checks, not locks: where a worker can write the folder (shared_lock off
+  or warn on FF Factory machines), one that swaps a link in and out while the copy or trim runs can still redirect one
+  (review w8290, measured: 10 times in 16,595), as it can sccache's own writes and evictions; that is a known hole with a
+  follow-up. Where the folder is locked to workers, nothing in it changes under the trim but the jobs' own servers.
+  Two more effects of several servers on one folder: a server that starts deletes every `.sccachetmp*` file in the
+  folder, so a copy running then loses those entries (counted failed), and a read-only server's hits do not refresh an
+  entry's time, so entries only locked slots hit are evicted first. A `local-gb` of 0 or one that is not a number trims nothing.
 - **A shared cache that stops answering mid-job is dropped (the breaker).** A server that passed `start` and then stalls would
   cost every uncached crate `SCCACHE_CACHE_READ_TIMEOUT_SECS` (3 s) on the build's critical path. So `start` also launches a small
   background loop under the job (`nohup`-style, off the step's output, its pid in `RUNNER_TEMP/sccache-breaker.pid`, ended by
