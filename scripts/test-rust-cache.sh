@@ -137,6 +137,10 @@ cat > "$tmp/fakefence.py" <<'FAKE'
 import os, sys
 a = sys.argv[1:]
 i = a.index('--')
+rw = [a[j + 1] for j in range(i) if a[j] == '--rw']
+for x in a[i + 1:]:
+    if '.ff-rust-cache-fence-probe-' in x and not any(x.startswith(r + '/') for r in rw):
+        os.makedirs(x, exist_ok=True)
 with open(os.path.join(os.environ['TMPD'], 'fence.log'), 'a') as f:
     f.write(' '.join(a[:i]) + chr(10))
 os.execvp(a[i + 1], a[i + 1:])

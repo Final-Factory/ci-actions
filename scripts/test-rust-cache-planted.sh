@@ -87,6 +87,8 @@ victims; before=$(vstate); fresh_mach; ln -s "$V/tag" "$T/mach/CACHEDIR.TAG"
 check "the job's server ran in the write fence" "$(grep -c "^rust-cache: sccache is on: local .*its server in a write fence (w8297)" "$T/leg1.out")" 1
 check "the builds went through" "$(grep -c 'BUILD FAILED' "$T/leg1.out")" 0
 check "the file it leads to is as it was" "$(vstate)" "$before"
+# the fence lets the server do its work: a fence that refused everything would pass every check above
+check "  and the server wrote its entries in the machine's folder" "$([ "$(find "$T/mach" -type f | grep -cE '/[0-9a-f]{64}$')" -ge 1 ] && echo yes)" yes
 [ "$(vstate)" = "$before" ] || sed 's/^/    /' "$T/leg1.out"
 
 echo "symlinks for the entry folders (0-f), to folders in the home folder"
@@ -134,12 +136,14 @@ check "unfenced, sccache rewrote the file CACHEDIR.TAG leads to" "$([ "$(cat "$V
 check "unfenced, sccache wrote entries where the folders' links lead" "$([ "$(vfiles)" -gt 0 ] && echo yes)" yes
 [ "$(vfiles)" -gt 0 ] || sed 's/^/    /' "$T/ctl.out"
 
-echo "a hard link to a file outside, made by a worker in its fence (the runner's fence goes by path, so it cannot tell)"
-victims; fresh_mach
-# What a fenced server does with one made anyway: measured, not checked (the worker's fence is what must refuse it).
-ln "$V/tag" "$T/mach/CACHEDIR.TAG" 2>/dev/null
+echo "a hard link to a file outside, made before the workers' fences refused them (the runner's fence goes by path)"
+victims; before=$(vstate); fresh_mach
+ln "$V/tag" "$T/mach/CACHEDIR.TAG"
+mkdir -p "$T/mach/f/f"; ln "$V/tag" "$T/mach/f/f/ff00000000000000000000000000000000000000000000000000000000000000"
 ( prjob 6 1 ) > "$T/leg6.out" 2>&1
-echo "  measured: a hard link at CACHEDIR.TAG made outside any fence; after a fenced job the file outside holds: [$(head -c 60 "$V/tag" | tr '\n' ' ')]"
+check "the start step removed both (it says so), and the file outside is as it was" "$(grep -c 'removed 2 file(s) with a second name' "$T/leg6.out") $([ "$(vstate)" = "$before" ] && echo same)" "1 same"
+check "  the job's server still ran in the fence, and the build went through" "$(grep -c 'its server in a write fence (w8297)' "$T/leg6.out") $(grep -c 'BUILD FAILED' "$T/leg6.out")" "1 0"
+[ "$(vstate)" = "$before" ] || sed 's/^/    /' "$T/leg6.out"
 victims; fresh_mach
 if [ "$os" = Linux ]; then
   python3 -I "$FF_COMPILE_CACHE_FENCE" --rw "$T/mach" --rw /dev -- ln "$V/tag" "$T/mach/CACHEDIR.TAG" 2>/dev/null
