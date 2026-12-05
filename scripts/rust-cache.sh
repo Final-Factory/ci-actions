@@ -584,6 +584,14 @@ stop_fence() {
   fi
 }
 
+# The entries of a disk cache folder in sccache's layout (<k0>/<k1>/<64-hex key>, preprocessor/<k0>/<k1>/<key>), counted
+# without following a link (find -P, the folder entered with cd -P): the stop step says how many this job added (w8290).
+count_entries() {
+  ( cd -P -- "$1" 2>/dev/null || exit 0
+    find . -mindepth 3 -maxdepth 4 -type f \( -path './[0-9a-f]/[0-9a-f]/*' -o -path './preprocessor/[0-9a-f]/[0-9a-f]/*' \) 2>/dev/null \
+      | grep -cE '^\./(preprocessor/)?[0-9a-f]/[0-9a-f]/[0-9a-f]{64}$' )
+}
+
 # After the upload: the private folder's entries go into the machine's folder.
 copy_main() {
   local src=${SCCACHE_DIR:-} dst=${FF_RUST_CACHE_COPY_TO:-} cf n ex fl ev rc
@@ -743,8 +751,20 @@ if [ "$VERB" = stop ]; then
   # Into a file, not a pipe: a hung sccache could keep a pipe open past its kill.
   statf=$tmpd/sccache-stats-$$.txt
   run_limited "$callsecs" "$scc" --show-stats > "$statf" 2>&1
-  grep -iE 'hits|misses|errors' "$statf"
+  # All of it (w8290): the requests, the non-cacheable reasons and the cache's own location, not only hits and misses,
+  # so a job whose server saw nothing says so.
+  echo "::group::rust-cache: sccache's counts for this job"; cat "$statf"; echo "::endgroup::"
   rm -f "$statf"
+  elog=$tmpd/sccache-error.log
+  if [ -s "$elog" ]; then
+    echo "::group::rust-cache: the last lines of sccache's error log"; tail -n 40 "$elog"; echo "::endgroup::"
+  fi
+  if [ -s "$tmpd/sccache-entries.start" ]; then
+    { read -r e0; IFS= read -r edir; } < "$tmpd/sccache-entries.start"
+    e1=$(count_entries "$edir")
+    case "$e0$e1" in *[!0-9]*|'') ;; *) say "the local cache folder $edir holds $e1 entries, $((e1 - e0)) more than when this job started (other jobs on the machine count too)" ;; esac
+    rm -f "$tmpd/sccache-entries.start"
+  fi
   # Stopped before the upload, so nothing is still writing the local cache.
   run_limited "$callsecs" "$scc" --stop-server >/dev/null 2>&1
   if [ -e "$brk_mark" ]; then
@@ -1022,6 +1042,9 @@ if start_server >/dev/null 2>&1; then
     [ "$upload" = 1 ] && rsum="$rsum; this job uploads its entries at stop"
   fi
   say "sccache is on: local $lsum, shared $rsum"
+  # The local folder's entries now, for stop's count of what this job wrote (w8290).
+  rm -f "$tmpd/sccache-entries.start"
+  if [ -n "$ldir" ]; then printf '%s\n%s\n' "$(count_entries "$ldir")" "$ldir" > "$tmpd/sccache-entries.start"; fi
 else
   # Later steps get an empty wrapper: cargo runs rustc itself. The port was free a moment ago, so a server
   # there now is most likely this start's own, half up; it is stopped only when its own report says it is
