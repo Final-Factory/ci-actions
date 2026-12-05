@@ -458,7 +458,7 @@ esac
 # Windows needs none (a Low-integrity worker cannot make a link to what it cannot write, measured in w8297); a system
 # this script does not know gets no fence, so no machine folder.
 fence_os=unknown
-case "$(uname -s 2>/dev/null)" in Linux) fence_os=landlock ;; Darwin) fence_os=seatbelt ;; MINGW*|MSYS*|CYGWIN*) fence_os=none ;; esac
+case "${RUST_CACHE_TEST_UNAME:-$(uname -s 2>/dev/null)}" in Linux) fence_os=landlock ;; Darwin) fence_os=seatbelt ;; MINGW*|MSYS*|CYGWIN*) fence_os=none ;; esac
 fence=() fence_why= fence_rps=()
 # fence_build FOLDER...: the command prefix that runs a program able to write only those folders (each that exists, by
 # its physical path), in `fence`; fails with the reason in fence_why. On a host that needs no fence, `fence` is empty.
@@ -636,11 +636,13 @@ brk_pid=$tmpd/sccache-breaker.pid brk_mark=$tmpd/sccache-breaker.tripped
 # srvfence the fence it runs in. The job's own SCCACHE_DIR is then a folder of its own, so a server a client starts by
 # itself (the one it talks to has gone: idle timeout, a crash) starts outside the fence on that folder, never on the
 # machine's. Empty: the server takes the job's settings as they are.
+# Its TMPDIR is one the fence grants: sccache --start-server waits on a socket in a temp folder (/tmp when TMPDIR is
+# unset, as on the runners; w8297 CI saw the fenced server "did not start" under Landlock with it unset).
 srv_dir= srv_cap= srvfence=()
 # shellcheck disable=SC2329  # called by start and breaker_trip
 start_server() {
   if [ -n "$srv_dir" ]; then
-    run_limited "$startsecs" env SCCACHE_DIR="$srv_dir" SCCACHE_CACHE_SIZE="$srv_cap" ${srvfence[@]+"${srvfence[@]}"} "$scc" --start-server
+    run_limited "$startsecs" env SCCACHE_DIR="$srv_dir" SCCACHE_CACHE_SIZE="$srv_cap" TMPDIR="${TMPDIR:-$tmpd}" ${srvfence[@]+"${srvfence[@]}"} "$scc" --start-server
   else
     run_limited "$startsecs" "$scc" --start-server
   fi

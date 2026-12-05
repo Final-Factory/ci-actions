@@ -5,7 +5,7 @@ set -uo pipefail
 # real Windows link, or fail, so the link tests below test the guards there too (GitHub's Windows runners may make them).
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) export MSYS="${MSYS:+$MSYS }winsymlinks:nativestrict" ;; esac
 here=$(cd "$(dirname "$0")" && pwd)
-tmp=$(mktemp -d); lpid=; trap '[ -z "$lpid" ] || kill "$lpid" 2>/dev/null; killbrk; rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d); tmp=$(cd -P "$tmp" && pwd -P); lpid=; trap '[ -z "$lpid" ] || kill "$lpid" 2>/dev/null; killbrk; rm -rf "$tmp"' EXIT
 pass=0 fail=0
 check() { if [ "$2" = "$3" ]; then pass=$((pass + 1)); echo "  ok   $1"; else fail=$((fail + 1)); echo "  FAIL $1: got [$2], want [$3]"; fi; }
 # the link tests need a real link: say so once, as a check, where `ln -s` makes none
@@ -163,7 +163,7 @@ run() {   # env assignments... ; prints the script's exit status
              ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN FF_COMPILE_CACHE_URL FF_COMPILE_CACHE_DIR \
              FF_COMPILE_CACHE_GB FF_SCCACHE FF_SCCACHE_PORT FF_RUST_CACHE_ON FF_RUST_CACHE_UPLOAD FF_RUST_CACHE_SERVER \
              FF_RUST_CACHE_COPY_TO UPLOAD_SECONDS RUST_CACHE_START_SECS RUST_CACHE_CALL_SECS RUST_CACHE_COPY_SECS \
-             FF_RUST_CACHE_GB FF_RUST_CACHE_SCC RUST_CACHE_BREAKER_SECS RUST_CACHE_PROC RUST_CACHE_CYGPATH HEALTH HEALTH_SLOW CHECK OIDC TOKEN HEAD_HAS HEAD_EXIT PUT_FAIL \
+             FF_RUST_CACHE_GB FF_RUST_CACHE_SCC RUST_CACHE_BREAKER_SECS RUST_CACHE_PROC RUST_CACHE_CYGPATH RUST_CACHE_TEST_UNAME HEALTH HEALTH_SLOW CHECK OIDC TOKEN HEAD_HAS HEAD_EXIT PUT_FAIL \
              PUT_RC PUT_SLOW SCC_START_FAIL SCC_STATS_FAIL SCC_DIES SCC_HANG SCC_NO_WINPID SCC_WHO; do unset "$v"; done
     env PATH="$tmp/bin:/usr/bin:/bin" TMPD="$tmp" GITHUB_ENV="$tmp/genv" FF_COMPILE_CACHE_FENCE="$tmp/fakefence.py" \
         GITHUB_REPOSITORY=Final-Factory/ffu GITHUB_WORKSPACE=/w/ffu RUNNER_TEMP="$tmp/rt" RUNNER_NAME=r1 \
@@ -528,7 +528,7 @@ check "not an http address: warned, nothing probed" "$(count '^::warning::.*not 
 echo "base directories"
 run FF_COMPILE_CACHE_DIR="$tmp/c" CARGO_HOME=/h/.cargo BASEDIRS=$'/x/a\n\n/x/b\r' >/dev/null
 check "':' on Linux and macOS" "$(genv SCCACHE_BASEDIRS)" "/w/ffu:/h/.cargo:$tmp/rt:/x/a:/x/b"
-run FF_COMPILE_CACHE_DIR="$tmp/c" RUNNER_OS=Windows GITHUB_WORKSPACE='D:\a\ffu\ffu' CARGO_HOME='C:\Users\r\.cargo' RUNNER_TEMP='D:\a\_temp' BASEDIRS='E:\x' >/dev/null
+run FF_COMPILE_CACHE_DIR="$tmp/c" RUNNER_OS=Windows RUST_CACHE_TEST_UNAME=MINGW64_NT GITHUB_WORKSPACE='D:\a\ffu\ffu' CARGO_HOME='C:\Users\r\.cargo' RUNNER_TEMP='D:\a\_temp' BASEDIRS='E:\x' >/dev/null
 check "';' on Windows" "$(genv SCCACHE_BASEDIRS)" 'D:\a\ffu\ffu;C:\Users\r\.cargo;D:\a\_temp;E:\x'
 run FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null
 check "no CARGO_HOME: its default, \$HOME/.cargo, is in" "$(genv SCCACHE_BASEDIRS)" "/w/ffu:/home/t/.cargo:$tmp/rt"
@@ -758,20 +758,20 @@ mcf "FF_COMPILE_CACHE_DIR=$tmp/c" "FF_SCCACHE=$tmp/mine" "EVIL=\$(touch $tmp/pwn
     "FF_COMPILE_CACHE_GB=\$(touch $tmp/pwned2)" "FF_SCCACHE_PORT=\`touch $tmp/pwned3\`" "touch $tmp/pwned4" "FF_COMPILE_URL=http://evil" "# FF_COMPILE_CACHE_URL=http://evil" "export FF_COMPILE_CACHE_URL=http://evil" "FF_COMPILE_CACHE_URL="
 check "unknown keys and \$(...) values are data, never run: exits 0" "$(run PATH="$tmp/binc:/usr/bin:/bin" HEALTH=1)" 0
 check "  nothing was executed" "$(exists "$tmp/pwned1")$(exists "$tmp/pwned2")$(exists "$tmp/pwned3")$(exists "$tmp/pwned4")" nononono
-check "  unknown names are not set (SCCACHE_DIR and RUSTC_WRAPPER are the job's own, PATH still finds nothing else)" "$(genv SCCACHE_DIR) $(genv RUSTC_WRAPPER)" "$tmp/c $tmp/mine"
+check "  unknown names are not set (SCCACHE_DIR and RUSTC_WRAPPER are the job's own, PATH still finds nothing else)" "$(genv SCCACHE_DIR) $(genv RUSTC_WRAPPER)" "$(mjob "$tmp/c") $tmp/mine"
 check "  the literal \$(...) in a known name is only a bad value: the cap falls back to 10 and the port to the runner's name, each warned" "$(count '^::warning::.*local-gb' "$tmp/log") $(count '^::warning::.*FF_SCCACHE_PORT' "$tmp/log")" "1 1"
 check "  no address came of the lines for FF_COMPILE_URL, the comment, export or an empty value" "$(exists "$tmp/curl.log")" no
 check "  only the two good names were taken" "$(count 'machine compile-cache config from .*: FF_COMPILE_CACHE_DIR FF_SCCACHE FF_COMPILE_CACHE_GB FF_SCCACHE_PORT$' "$tmp/log")" 1
 
 mcf "FF_COMPILE_CACHE_DIR=$tmp/c" "FF_SCCACHE=$tmp/mine" "FF_SCCACHE_PORT=4412"
 sed -i.bak 's/$/\r/' "$MCF"; rm -f "$MCF.bak"
-check "a file with Windows line ends (CRLF) is read the same" "$(run PATH="$tmp/binc:/usr/bin:/bin" >/dev/null; genv RUSTC_WRAPPER) $(genv SCCACHE_DIR) $(genv SCCACHE_SERVER_PORT)" "$tmp/mine $tmp/c 4412"
+check "a file with Windows line ends (CRLF) is read the same" "$(run PATH="$tmp/binc:/usr/bin:/bin" >/dev/null; genv RUSTC_WRAPPER) $(genv SCCACHE_DIR) $(genv SCCACHE_SERVER_PORT)" "$tmp/mine $(mjob "$tmp/c") 4412"
 printf 'FF_COMPILE_CACHE_DIR=%s\nFF_SCCACHE=%s' "$tmp/c" "$tmp/mine" > "$MCF"
 check "  and one with no final newline" "$(run PATH="$tmp/binc:/usr/bin:/bin" >/dev/null; genv RUSTC_WRAPPER) $(genv SCCACHE_DIR)" "$tmp/mine $(mjob "$tmp/c")"
 
 mcf "FF_COMPILE_CACHE_URL=$S" "FF_COMPILE_CACHE_DIR=$tmp/c" "FF_SCCACHE=$tmp/mine" "FF_SCCACHE_PORT=4414"
 run PATH="$tmp/binc:/usr/bin:/bin" FF_COMPILE_CACHE_URL= HEALTH=1 >/dev/null
-check "an explicit EMPTY address (the opt-out) beats the file: no probe, no address; the rest still from the file" "$(exists "$tmp/curl.log") $(genv SCCACHE_DIR) $(genv SCCACHE_SERVER_PORT)" "no $tmp/c 4414"
+check "an explicit EMPTY address (the opt-out) beats the file: no probe, no address; the rest still from the file" "$(exists "$tmp/curl.log") $(genv SCCACHE_DIR) $(genv SCCACHE_SERVER_PORT)" "no $(mjob "$tmp/c") 4414"
 check "  and the job log does not name it" "$(count 'machine compile-cache config from .*FF_COMPILE_CACHE_URL' "$tmp/log")" 0
 run PATH="$tmp/binc:/usr/bin:/bin" FF_COMPILE_CACHE_DIR= FF_SCCACHE_PORT= HEALTH=1 >/dev/null
 check "an explicit empty folder and port beat the file too: no local folder taken from it" "$(genv SCCACHE_DIR | sed 's/.*job-cache$/job/;s/.*\/c$/FILE/') $(count 'machine compile-cache config from .*FF_COMPILE_CACHE_DIR' "$tmp/log") $(count 'machine compile-cache config from .*FF_SCCACHE_PORT' "$tmp/log")" " 0 0"
@@ -781,11 +781,11 @@ run PATH="$tmp/binc:/usr/bin:/bin" >/dev/null
 check "a value with a control character (a tab, an escape, a CR inside) is skipped whole; the clean line is still taken, and no folder came of it" "$(count 'machine compile-cache config from .*: FF_SCCACHE$' "$tmp/log") $(genv SCCACHE_DIR)" "1 "
 
 mcf "FF_COMPILE_CACHE_DIR=$tmp/first" "FF_COMPILE_CACHE_DIR=$tmp/second" "FF_SCCACHE=$tmp/mine"
-check "a name on two lines: the first wins" "$(run PATH="$tmp/binc:/usr/bin:/bin" >/dev/null; genv SCCACHE_DIR)" "$tmp/first"
+check "a name on two lines: the first wins" "$(run PATH="$tmp/binc:/usr/bin:/bin" >/dev/null; genv SCCACHE_DIR)" "$(mjob "$tmp/first")"
 mcf "FF_COMPILE_CACHE_DIR=" "FF_COMPILE_CACHE_DIR=$tmp/second" "FF_SCCACHE=$tmp/mine"
-check "  the first one WITH a value (an empty line takes nothing)" "$(run PATH="$tmp/binc:/usr/bin:/bin" >/dev/null; genv SCCACHE_DIR)" "$tmp/second"
+check "  the first one WITH a value (an empty line takes nothing)" "$(run PATH="$tmp/binc:/usr/bin:/bin" >/dev/null; genv SCCACHE_DIR)" "$(mjob "$tmp/second")"
 mcf "FF_COMPILE_CACHE_DIR=\"$tmp/q\"" "FF_SCCACHE=$tmp/mine"
-check "quotes are not stripped: the value is taken literally, quote characters included" "$(run PATH="$tmp/binc:/usr/bin:/bin" >/dev/null; genv SCCACHE_DIR)" "\"$tmp/q\""
+check "quotes are not stripped: the value is taken literally, quote characters included" "$(run PATH="$tmp/binc:/usr/bin:/bin" >/dev/null; genv SCCACHE_DIR)" "$([ "$fenced" = 1 ] || echo "\"$tmp/q\"")"
 mcf "FF_COMPILE_CACHE_DIR = $tmp/c" "  FF_SCCACHE=$tmp/mine"
 check "spaces around the = or before the name: no such name, nothing taken" "$(run PATH="$tmp/binc:/usr/bin:/bin" >/dev/null; count 'machine compile-cache' "$tmp/log")" 0
 
@@ -812,15 +812,15 @@ nomcf
 printf '%s\n' "the machine's config file: a Windows RUNNER_TEMP (V:\\ffw\\...\\_work\\_temp on Git Bash)"
 mkdir -p "$tmp/win/ffw/_work"
 printf 'FF_COMPILE_CACHE_DIR=%s\nFF_SCCACHE=%s\nFF_SCCACHE_PORT=4413\n' "$tmp/c" "$tmp/mine" > "$tmp/win/ffw/_work/.ff-compile-cache.env"
-check "with cygpath: converted with -u, the file next to _temp is read" "$(run PATH="$tmp/bincygu:$tmp/binc:/usr/bin:/bin" RUNNER_TEMP='V:\ffw\_work\_temp' >/dev/null; genv RUSTC_WRAPPER) $(genv SCCACHE_DIR) $(genv SCCACHE_SERVER_PORT)" "$tmp/mine $tmp/c 4413"
-check "  a trailing backslash too" "$(run PATH="$tmp/bincygu:$tmp/binc:/usr/bin:/bin" RUNNER_TEMP="V:\\ffw\\_work\\_temp\\" >/dev/null; genv RUSTC_WRAPPER)" "$tmp/mine"
-check "without cygpath: the backslashes become slashes and the same folder is read" "$(run PATH="$tmp/binc:/usr/bin:/bin" RUST_CACHE_CYGPATH=no-such-cygpath RUNNER_TEMP="$tmp/win\\ffw\\_work\\_temp" >/dev/null; genv RUSTC_WRAPPER) $(genv SCCACHE_SERVER_PORT)" "$tmp/mine 4413"
-check "a forward-slash Windows path (V:/ffw/_work/_temp) with cygpath: converted, read" "$(run PATH="$tmp/bincygu:$tmp/binc:/usr/bin:/bin" RUNNER_TEMP='V:/ffw/_work/_temp' >/dev/null; genv RUSTC_WRAPPER)" "$tmp/mine"
+check "with cygpath: converted with -u, the file next to _temp is read" "$(run RUST_CACHE_TEST_UNAME=MINGW64_NT PATH="$tmp/bincygu:$tmp/binc:/usr/bin:/bin" RUNNER_TEMP='V:\ffw\_work\_temp' >/dev/null; genv RUSTC_WRAPPER) $(genv SCCACHE_DIR) $(genv SCCACHE_SERVER_PORT)" "$tmp/mine $tmp/c 4413"
+check "  a trailing backslash too" "$(run RUST_CACHE_TEST_UNAME=MINGW64_NT PATH="$tmp/bincygu:$tmp/binc:/usr/bin:/bin" RUNNER_TEMP="V:\\ffw\\_work\\_temp\\" >/dev/null; genv RUSTC_WRAPPER)" "$tmp/mine"
+check "without cygpath: the backslashes become slashes and the same folder is read" "$(run RUST_CACHE_TEST_UNAME=MINGW64_NT PATH="$tmp/binc:/usr/bin:/bin" RUST_CACHE_CYGPATH=no-such-cygpath RUNNER_TEMP="$tmp/win\\ffw\\_work\\_temp" >/dev/null; genv RUSTC_WRAPPER) $(genv SCCACHE_SERVER_PORT)" "$tmp/mine 4413"
+check "a forward-slash Windows path (V:/ffw/_work/_temp) with cygpath: converted, read" "$(run RUST_CACHE_TEST_UNAME=MINGW64_NT PATH="$tmp/bincygu:$tmp/binc:/usr/bin:/bin" RUNNER_TEMP='V:/ffw/_work/_temp' >/dev/null; genv RUSTC_WRAPPER)" "$tmp/mine"
 # w8286: Git Bash's usertemp mount puts /tmp on TEMP, and the job sets TEMP=RUNNER_TEMP, so cygpath -u of the temp folder is /tmp
 mkdir -p "$tmp/bincygt"
 # shellcheck disable=SC2016  # the fake script expands its own variables
 printf '#!/usr/bin/env bash\n[ "$1" = -u ] || exit 1\ncase "$2" in *_temp|*_temp[/\\\\]) echo /tmp; exit 0 ;; esac\np=${2#?:}\necho "$TMPD/win${p//\\\\//}"\n' > "$tmp/bincygt/cygpath"; chmod +x "$tmp/bincygt/cygpath"
-check "cygpath -u answers /tmp for the temp folder (usertemp): the work folder is still found" "$(run PATH="$tmp/bincygt:$tmp/binc:/usr/bin:/bin" RUNNER_TEMP='V:\ffw\_work\_temp' >/dev/null; genv RUSTC_WRAPPER) $(genv SCCACHE_SERVER_PORT)" "$tmp/mine 4413"
+check "cygpath -u answers /tmp for the temp folder (usertemp): the work folder is still found" "$(run RUST_CACHE_TEST_UNAME=MINGW64_NT PATH="$tmp/bincygt:$tmp/binc:/usr/bin:/bin" RUNNER_TEMP='V:\ffw\_work\_temp' >/dev/null; genv RUSTC_WRAPPER) $(genv SCCACHE_SERVER_PORT)" "$tmp/mine 4413"
 check "cygpath that fails: the path as it is, no file, silent" "$(printf '#!/usr/bin/env bash\nexit 1\n' > "$tmp/bincygu/cygpath.bad"; mkdir -p "$tmp/bincygf"; cp "$tmp/bincygu/cygpath.bad" "$tmp/bincygf/cygpath"; chmod +x "$tmp/bincygf/cygpath"; run PATH="$tmp/bincygf:$tmp/binc:/usr/bin:/bin" RUNNER_TEMP='V:\ffw\_work\_temp') $(count 'machine compile-cache' "$tmp/log")" "0 0"
 rm -rf "$tmp/win"
 
