@@ -303,57 +303,108 @@ upload_main() {
   return 0
 }
 
-# shellcheck disable=SC2329  # run through run_limited
-# copy_files SRC DST COUNTFILE GB: copy the cache entries of SRC (the job's private folder) into DST (the machine's
-# folder) where DST has none yet. Each goes to <k0>/<k1>/.sccachetmp-<key>-<pid> first, a name sccache never
-# reads as an entry (and removes), and is renamed when whole: a copy that is killed leaves no half entry
-# under a key. Then DST is held to GB gigabytes: stray temp files over an hour old go, then the oldest entries
-# by mtime until it is under. "copied existed failed evicted" is kept in COUNTFILE as it goes, as the run is
-# under a time limit.
-copy_files() {
-  local src=$1 dst=$2 cf=$3 gbcap=$4 n=0 ex=0 fl=0 ev=0 f d t
-  printf '0 0 0 0\n' > "$cf"
-  while IFS= read -r f; do
-    entry_key "$f" "$src" || continue
-    d=$dst/${ekey:0:1}/${ekey:1:1}
-    t=$d/.sccachetmp-$ekey-$$
-    if [ -e "$d/$ekey" ]; then
-      ex=$((ex + 1))
-    elif mkdir -p "$d" 2>/dev/null && cp "$f" "$t" 2>/dev/null && mv "$t" "$d/$ekey" 2>/dev/null; then
-      n=$((n + 1))
-    else
-      rm -f "$t" 2>/dev/null; fl=$((fl + 1))
-    fi
-    printf '%s %s %s %s\n' "$n" "$ex" "$fl" "$ev" > "$cf"
-  done < <(find "$src" -type f 2>/dev/null)
-  trim_files "$dst" "$cf" "$gbcap"
+# real_dir DIR: the folder's own path, with no link in it, in $rdir; fails when DIR is a link itself (trailing slashes
+# do not hide one: review w8290 D4) or is not a folder. Workers may write the machine's folder under shared_lock
+# off or warn, so what is done in it is done from inside it, never along a path a link swapped in can redirect.
+rdir=
+# shellcheck disable=SC2329  # called from the functions run through run_limited
+real_dir() {
+  local p=$1
+  while [ "${#p}" -gt 1 ] && [ "${p%/}" != "$p" ]; do p=${p%/}; done
+  [ -d "$p" ] && [ ! -L "$p" ] || return 1
+  rdir=$(cd -P -- "$p" 2>/dev/null && pwd -P) && [ -n "$rdir" ]
+}
+
+# shellcheck disable=SC2329  # called from copy_files
+# into_sub REAL SUB [make]: cd into REAL/SUB (SUB is "<k0>/<k1>" or "preprocessor/<k0>/<k1>"), making each missing
+# folder with `make`, and only when every step is a real folder of REAL: a link there fails, so nothing is
+# written or deleted outside the folder through one.
+into_sub() {
+  local real=$1 sub=$2 make=${3:-} part rest=$2/ at=$1
+  cd -P -- "$real" 2>/dev/null || return 1
+  while [ -n "$rest" ]; do
+    part=${rest%%/*}; rest=${rest#*/}
+    if [ -n "$make" ] && [ ! -e "$part" ] && [ ! -L "$part" ]; then mkdir -- "$part" 2>/dev/null; fi
+    [ -d "$part" ] && [ ! -L "$part" ] && cd -P -- "$part" 2>/dev/null || return 1
+    at=$at/$part
+  done
+  [ "$(pwd -P)" = "$real/$sub" ] && [ "$at" = "$real/$sub" ]
 }
 
 # shellcheck disable=SC2329  # run through run_limited
-# trim_files DST COUNTFILE GB: hold DST to GB gigabytes, stray temp files over an hour old first, then the oldest
-# entries by mtime, counting into the fourth number of COUNTFILE. find never follows a link (neither DST itself nor one
-# inside it), so this deletes only files in the folder (w8290: a worker may write the folder; review w8290 D1/D2).
+# copy_files SRC DST COUNTFILE GB: copy the cache entries of SRC (the job's private folder) into DST (the machine's
+# folder) where DST has none yet. Each is written from inside its <k0>/<k1> folder (into_sub) to a fresh
+# .sccachetmp-<key>-<pid>-<random> name opened only when no file or link is there (noclobber: review w8290 D3), a
+# name sccache never reads as an entry, and renamed to the key when whole: a copy that is killed leaves no half
+# entry under a key. Then DST is held to GB gigabytes (trim_files). "copied existed failed evicted" is kept in
+# COUNTFILE as it goes, as the run is under a time limit.
+copy_files() {
+  local src=$1 dst=$2 cf=$3 gbcap=$4 n=0 ex=0 fl=0 ev=0 f t real
+  case "$cf" in /*) ;; *) cf=$PWD/$cf ;; esac
+  case "$src" in /*) ;; *) src=$PWD/$src ;; esac
+  printf '0 0 0 0\n' > "$cf"
+  real_dir "$dst" || return 0
+  real=$rdir
+  while IFS= read -r f; do
+    entry_key "$f" "$src" || continue
+    if ! into_sub "$real" "${ekey:0:1}/${ekey:1:1}" make; then
+      fl=$((fl + 1))
+    elif [ -e "$ekey" ] || [ -L "$ekey" ]; then
+      ex=$((ex + 1))
+    else
+      t=.sccachetmp-$ekey-$$-$RANDOM$RANDOM
+      if (set -C; cat -- "$f" > "$t") 2>/dev/null && [ ! -e "$ekey" ] && [ ! -L "$ekey" ] && mv -f -- "$t" "$ekey" 2>/dev/null; then
+        n=$((n + 1))
+      else
+        [ -f "$t" ] && [ ! -L "$t" ] && rm -f -- "$t" 2>/dev/null; fl=$((fl + 1))
+      fi
+    fi
+    printf '%s %s %s %s\n' "$n" "$ex" "$fl" "$ev" > "$cf"
+  done < <(find "$src" -type f 2>/dev/null)
+  cd / || return 0
+  trim_files "$real" "$cf" "$gbcap"
+}
+
+# shellcheck disable=SC2329  # run through run_limited
+# trim_files DST COUNTFILE GB: hold DST to GB gigabytes, counting into the fourth number of COUNTFILE: stray temp files
+# over an hour old go, then the oldest entries by mtime until it is under. Only files where sccache keeps an entry are
+# listed (<k0>/<k1>/<64-hex key>, and preprocessor/<k0>/<k1>/<key>), by a find that follows no link, run from inside
+# DST; each is deleted from inside its own folder (into_sub), so a link a worker swaps in anywhere on the way never
+# takes a delete out of the folder (w8290: workers may write it under shared_lock off or warn; review w8290 D1/D2). A
+# listed path holds no newline: no name of the layout can, and a line a newline split off holds no '/', so it is dropped.
 trim_files() {
-  local dst=$1 cf=$2 gbcap=$3 n=0 ex=0 fl=0 ev=0 f lst capb total
+  local dst=$1 cf=$2 gbcap=$3 n=0 ex=0 fl=0 ev=0 p lst capb total real
+  case "$cf" in /*) ;; *) cf=$PWD/$cf ;; esac
   read -r n ex fl ev < "$cf" 2>/dev/null
-  [ -d "$dst" ] && [ ! -L "$dst" ] || return 0
-  find "$dst" -type f -name '.sccachetmp-*' -mmin +60 -exec rm -f {} + 2>/dev/null
+  real_dir "$dst" || return 0
+  real=$rdir
+  cd -P -- "$real" 2>/dev/null || return 0
+  find . -mindepth 3 -maxdepth 4 -type f -name '.sccachetmp-*' -mmin +60 \
+    \( -path './[0-9a-f]/[0-9a-f]/*' -o -path './preprocessor/[0-9a-f]/[0-9a-f]/*' \) -delete 2>/dev/null
   case "$gbcap" in ''|*[!0-9]*|0) return 0 ;; esac
   lst=$cf.lst
   # "mtime size path" for each file: GNU stat, else BSD stat.
-  if stat -c %Y "$dst" >/dev/null 2>&1; then find "$dst" -type f -exec stat -c '%Y %s %n' {} + > "$lst" 2>/dev/null
-  else find "$dst" -type f -exec stat -f '%m %z %N' {} + > "$lst" 2>/dev/null; fi
-  awk '{ p = $0; sub(/^[0-9]+ [0-9]+ /, "", p); k = split(p, a, "/"); b = a[k]
-         if (length(b) == 64 && b !~ /[^0-9a-f]/) print }' "$lst" | sort -n > "$lst.e"
+  if stat -c %Y . >/dev/null 2>&1; then
+    find . -mindepth 3 -maxdepth 4 -type f \( -path './[0-9a-f]/[0-9a-f]/*' -o -path './preprocessor/[0-9a-f]/[0-9a-f]/*' \) \
+      -exec stat -c '%Y %s %n' {} + > "$lst" 2>/dev/null
+  else
+    find . -mindepth 3 -maxdepth 4 -type f \( -path './[0-9a-f]/[0-9a-f]/*' -o -path './preprocessor/[0-9a-f]/[0-9a-f]/*' \) \
+      -exec stat -f '%m %z %N' {} + > "$lst" 2>/dev/null
+  fi
+  grep -E '^[0-9]+ [0-9]+ \./(preprocessor/)?[0-9a-f]/[0-9a-f]/[0-9a-f]{64}$' "$lst" | sort -n > "$lst.e"
   capb=$((gbcap * 1073741824))
   total=$(awk '{ t += $2 } END { printf "%.0f", t }' "$lst.e")
   if [ "${total:-0}" -gt "$capb" ]; then
-    awk -v cap="$capb" -v tot="$total" '{ if (tot > cap) { p = $0; sub(/^[0-9]+ [0-9]+ /, "", p); print p; tot -= $2 } }' "$lst.e" > "$lst.d"
-    while IFS= read -r f; do
-      rm -f "$f" 2>/dev/null && ev=$((ev + 1))
-      printf '%s %s %s %s\n' "$n" "$ex" "$fl" "$ev" > "$cf"
+    awk -v cap="$capb" -v tot="$total" '{ if (tot > cap) { print $3; tot -= $2 } }' "$lst.e" > "$lst.d"
+    while IFS= read -r p; do
+      p=${p#./}
+      if into_sub "$real" "${p%/*}" && [ -f "${p##*/}" ] && [ ! -L "${p##*/}" ] && rm -f -- "${p##*/}" 2>/dev/null; then
+        ev=$((ev + 1))
+        printf '%s %s %s %s\n' "$n" "$ex" "$fl" "$ev" > "$cf"
+      fi
     done < "$lst.d"
   fi
+  cd / || return 0
 }
 
 # After the upload: the private folder's entries go into the machine's folder.
@@ -581,6 +632,8 @@ fi
 # (w8290). A main push reads a fresh folder of its own instead, copied into `mach` at stop (see the header):
 # nothing a pull request wrote there can reach the shared cache.
 mach=${LOCAL_DIR:-${FF_COMPILE_CACHE_DIR:-}}
+# a trailing slash would make -L see the folder behind a link (review w8290 D4)
+while [ "${#mach}" -gt 1 ] && [ "${mach%/}" != "$mach" ]; do mach=${mach%/}; done
 if [ -n "$mach" ] && [ -L "$mach" ]; then
   # review w8290 D1: workers may write the folder's parent; the server and the trim below run outside any fence
   warn "the local compile cache folder '$mach' is a link; not using it"; mach=

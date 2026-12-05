@@ -127,8 +127,12 @@ input and `FF_COMPILE_CACHE_URL=` (the way to opt out of the shared cache) win o
 - **Only a push to `main` writes the shared server** (the event is `push` and the ref is `refs/heads/main`, whatever the
   repository's default branch is; the server grants writes to nothing else). **Every job writes the machine's local folder**
   (`FF_COMPILE_CACHE_DIR`, w8290, lothsahn: "Accept the risk, let every build write to it"): every job but a push to `main`
-  reads and writes it directly, `READ_WRITE` with the cap `local-gb`, and the server read-only. The accepted risk: a
-  tampered build can plant an entry that later builds on that machine reuse.
+  reads and writes it directly, `READ_WRITE`, and the server read-only. Its sccache server never evicts there (its cap is
+  `1000000G`): sccache's own eviction deletes by the path it indexed at the first compile, through any link a worker swaps
+  in later (review w8290), so `stop` holds the folder to `local-gb` instead, with the same trim as the copy below
+  (`the machine's cache folder ... held to N GB: evicted X`). The folder may pass `local-gb` while jobs run. The accepted
+  risk: a tampered build can plant an entry that later builds on that machine reuse. A machine folder that is itself a link
+  (a trailing slash does not hide one) is not used.
   Pull request code runs as the same user on the same runner, so the machine folder is something a pull request can
   fill, and a push to `main` must not publish what is in it: nothing a pull request leaves in the machine folder is
   uploaded. (Processes of the same user can still tamper with the job's own folder and with the sccache binary, as they can
@@ -150,12 +154,13 @@ input and `FF_COMPILE_CACHE_URL=` (the way to opt out of the shared cache) win o
   After the upload, `stop` copies the folder's entries into the machine folder (a local `cp`, an existing entry is kept,
   120 seconds at most, never failing the job), so pull requests on this machine hit what the push built, and a machine
   that cannot reach the server (no upload) still builds its pull requests from a warm local cache. Each file is copied to
-  `<k0>/<k1>/.sccachetmp-<key>-<pid>` and renamed when whole (sccache removes that prefix itself, and never reads it as an
+  `<k0>/<k1>/.sccachetmp-<key>-<pid>-<random>`, from inside that folder and only when every step to it is a real folder
+  (a link there counts the entry as failed), opened only when no file or link has that name, and renamed when whole (sccache removes that prefix itself, and never reads it as an
   entry), so a killed copy leaves no half entry under a key. Then the copy holds the machine folder to `local-gb`: stray temp
-  files over an hour old go, then the oldest entries by modification time until it is under the limit. This is
-  the copy's own limit; a job that writes the machine folder directly is held to the same `local-gb` by sccache, which
-  trims a disk cache to its limit at its first read and as it writes (a limit of 0 empties the folder), so `local-gb`
-  must be at least 1.
+  files over an hour old go, then the oldest entries by modification time until it is under the limit. The trim lists
+  only sccache's entry layout (`<k0>/<k1>/<64-hex key>` and `preprocessor/<k0>/<k1>/<key>`) with a `find` run from inside
+  the folder that follows no link, and deletes each file from inside its own folder, so no link and no name with a newline
+  in it takes a delete outside the folder. A `local-gb` of 0 or one that is not a number trims nothing.
 - **A shared cache that stops answering mid-job is dropped (the breaker).** A server that passed `start` and then stalls would
   cost every uncached crate `SCCACHE_CACHE_READ_TIMEOUT_SECS` (3 s) on the build's critical path. So `start` also launches a small
   background loop under the job (`nohup`-style, off the step's output, its pid in `RUNNER_TEMP/sccache-breaker.pid`, ended by
@@ -177,7 +182,7 @@ converted with `cygpath -m` when it exists. When a time limit kills a call, it a
 process's Windows pid (from `/proc/<pid>/winpid`), because a bash kill does not reach a native child there. **The Windows
 paths (`cygpath`, `taskkill`) are written from the documentation and are not verified on Windows.**
 `start` sets, for the later steps and for the sccache server it starts: `RUSTC_WRAPPER`, `SCCACHE_DIR`,
-`SCCACHE_CACHE_SIZE` (`local-gb`), `SCCACHE_LOCAL_RW_MODE` (`READ_WRITE`, w8290), `SCCACHE_WEBDAV_ENDPOINT` (`$server/cache`, no trailing slash), `SCCACHE_WEBDAV_KEY_PREFIX`, `SCCACHE_WEBDAV_RW_MODE` (always `READ_ONLY`),
+`SCCACHE_CACHE_SIZE` (`local-gb` for a push to `main`'s own folder, `1000000G` on the machine folder), `SCCACHE_LOCAL_RW_MODE` (`READ_WRITE`, w8290), `SCCACHE_WEBDAV_ENDPOINT` (`$server/cache`, no trailing slash), `SCCACHE_WEBDAV_KEY_PREFIX`, `SCCACHE_WEBDAV_RW_MODE` (always `READ_ONLY`),
 `SCCACHE_WEBDAV_DISABLE_CREATE_DIR`, `SCCACHE_SKIP_CACHE_CHECK`, `SCCACHE_CACHE_READ_TIMEOUT_SECS=3` (a stalled cache read stops holding a compile for a minute; only with a shared cache),
 `SCCACHE_BASEDIRS` (separated by `;` on Windows, `:` elsewhere), and `CARGO_HOME` (its value when set, else `$HOME/.cargo`, in the
 Windows form from `cygpath -w` there; always exported, and always one of the base directories),

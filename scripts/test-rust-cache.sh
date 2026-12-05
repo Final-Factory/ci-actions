@@ -65,7 +65,8 @@ printf '#!/usr/bin/env bash\necho Linux\n' > "$tmp/binl/uname"; chmod +x "$tmp/b
 printf '#!/usr/bin/env bash\necho "$*" >> "$TMPD/taskkill.log"\n' > "$tmp/bin/taskkill"; chmod +x "$tmp/bin/taskkill"
 # A cp that is killed half way: it has written part of the file, and then does not finish.
 # shellcheck disable=SC2016  # the fake script expands its own variables
-printf '#!/usr/bin/env bash\nprintf part > "${@: -1}"\nexec sleep 4\n' > "$tmp/bincp/cp"; chmod +x "$tmp/bincp/cp"
+# the copy writes each entry with `cat -- FILE`: this one writes part of it and hangs (any other cat is the real one)
+printf '#!/usr/bin/env bash\nif [ "$1" = -- ]; then printf part; exec sleep 4; fi\nexec /bin/cat "$@"\n' > "$tmp/bincp/cat"; chmod +x "$tmp/bincp/cat"
 # shellcheck disable=SC2016  # the fake script expands $2 itself
 printf '#!/usr/bin/env bash\necho "W:$2"\n' > "$tmp/bincyg/cygpath"; chmod +x "$tmp/bincyg/cygpath"
 # The fake curl logs its arguments, and its stdin when told to read a config from it; the answer comes from
@@ -394,10 +395,14 @@ check "  with none at all, it warns and exits 0" \
 rm -rf "$tmp/c"; mkdir -p "$tmp/c"; : > "$tmp/c/${K1:0:1}"     # a file where a folder is needed
 stoprun >/dev/null
 check "an entry that cannot be copied is counted, never fails the job" "$(grep '^rust-cache: copy to' "$tmp/log" | sed 's/, [0-9]* s$/, N s/') $(find "$tmp/c" -name '.sccachetmp*' | wc -l | tr -d ' ')" "rust-cache: copy to the machine's cache folder $tmp/c: copied 2, already there 0, failed 1, evicted 0, N s 0"
+rm -rf "$tmp/c" "$tmp/victim"; mkdir -p "$tmp/c" "$tmp/victim"; ln -s "$tmp/victim" "$tmp/c/${K1:0:1}"   # a worker's link where a folder is needed
+stoprun >/dev/null
+check "an entry whose folder is a link is counted failed, and nothing is written behind the link (review w8290 D3)" "$(grep '^rust-cache: copy to' "$tmp/log" | sed 's/, [0-9]* s$/, N s/') $(find "$tmp/victim" | wc -l | tr -d ' ')" "rust-cache: copy to the machine's cache folder $tmp/c: copied 2, already there 0, failed 1, evicted 0, N s 1"
+rm -rf "$tmp/c" "$tmp/victim"; mkdir -p "$tmp/c"
 rm -rf "$tmp/c"; mkdir -p "$tmp/c"
 check "a copy that takes too long is stopped at its limit: exits 0, says so" "$(stoprun RUST_CACHE_COPY_SECS=1 PATH="$tmp/bincp:$tmp/bin:/usr/bin:/bin") $(count 'time limit of 1 s' "$tmp/log")" "0 1"
-check "  the half-written copy is under a name sccache reads as no entry (.sccachetmp-<key>-<pid>), and no entry is there" \
-  "$(find "$tmp/c" -type f | sed "s|^$tmp/c/././||" | sed 's/-[0-9]*$//; s/^\(\.sccachetmp-\)[0-9a-f]\{64\}$/\1KEY/' | sort | uniq -c | tr -s ' ' | tr '\n' ';')" " 1 .sccachetmp-KEY;"
+check "  the half-written copy is under a name sccache reads as no entry (.sccachetmp-<key>-<pid>-<random>), and no entry is there" \
+  "$(find "$tmp/c" -type f | sed "s|^$tmp/c/././||" | sed 's/-[0-9]*-[0-9]*$//; s/^\(\.sccachetmp-\)[0-9a-f]\{64\}$/\1KEY/' | sort | uniq -c | tr -s ' ' | tr '\n' ';')" " 1 .sccachetmp-KEY;"
 sleep 4   # the fake cp that was killed ends
 mkdir -p "$tmp/c/${K1:0:1}/${K1:1:1}"; touch -t 202001010000 "$tmp/c/${K1:0:1}/${K1:1:1}/.sccachetmp-old-1"; touch "$tmp/c/${K1:0:1}/${K1:1:1}/.sccachetmp-new-2"
 stoprun >/dev/null
@@ -440,6 +445,20 @@ check "  it says how many" "$(grep '^rust-cache: the machine' "$tmp/log" | sed '
 rm -rf "$tmp/c" "$tmp/c2"; mkdir -p "$tmp/c2"; ln -s "$tmp/c2" "$tmp/c"
 run SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null
 check "a machine folder that is itself a link is not used, with a warning" "$(count "$tmp/c" "$tmp/genv") $(count 'is a link; not using it' "$tmp/log")" "0 1"
+rm -rf "$tmp/c" "$tmp/victim"; mkdir -p "$tmp/c" "$tmp/victim"
+run SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" LOCAL_GB=1 >/dev/null
+for k in "$KA" "$KB" "$KC"; do entry "$k" "$tmp/c"; dd if=/dev/null of="$tmp/c/${k:0:1}/${k:1:1}/$k" bs=1 count=0 seek=419430400 2>/dev/null; done
+touch -t 202001010000 "$tmp/c/${KA:0:1}/${KA:1:1}/$KA"; touch -t 202101010000 "$tmp/c/${KB:0:1}/${KB:1:1}/$KB"; touch -t 202201010000 "$tmp/c/${KC:0:1}/${KC:1:1}/$KC"
+# a file outside, and a worker's file in the folder whose name, after a newline, reads as an old entry line naming it
+dd if=/dev/null of="$tmp/victim/$KV" bs=1 count=0 seek=419430400 2>/dev/null
+nl="$tmp/c/${KB:0:1}/${KB:1:1}/z
+1 419430400 $tmp/victim/$KV"
+: > "$nl"; touch -t 201901010000 "$nl"
+check "a name with a newline in it names no file to delete (review w8290 D2): exits 0" "$(stoprun)" 0
+check "  the oldest entry goes, the file outside stays" "$(exists "$tmp/c/${KA:0:1}/${KA:1:1}/$KA") $(exists "$tmp/c/${KB:0:1}/${KB:1:1}/$KB") $(exists "$tmp/victim/$KV")" "no yes yes"
+rm -rf "$tmp/c" "$tmp/c2" "$tmp/victim"; mkdir -p "$tmp/c2"; ln -s "$tmp/c2" "$tmp/c"
+run SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c/" >/dev/null
+check "  a trailing slash does not hide the link (review w8290 D4)" "$(count "$tmp/c" "$tmp/genv") $(count 'is a link; not using it' "$tmp/log")" "0 1"
 rm -f "$tmp/c"; rm -rf "$tmp/c2" "$tmp/victim"; mkdir -p "$tmp/c"
 run GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/feature SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" "${OIDCENV[@]}" >/dev/null
 check "a push to another branch writes the machine's folder too" "$(genv SCCACHE_DIR) $(genv SCCACHE_LOCAL_RW_MODE)" "$tmp/c READ_WRITE"
