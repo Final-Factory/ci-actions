@@ -30,7 +30,7 @@ fi
 mkdir -p "$T/store" "$T/src" "$T/mach"
 python3 -I "$here/fake-webdav.py" --bind "$addr" --root "$T/store" --log "$T/req.log" --stall-file "$T/stall" --port-file "$T/port" &
 spid=$!
-for _ in $(seq 1 50); do [ -s "$T/port" ] && break; sleep 0.1; done
+for _ in $(seq 1 300); do [ -s "$T/port" ] && break; sleep 0.1; done
 [ -s "$T/port" ] || { echo "the fake server did not start"; exit 1; }
 srv=http://$addr:$(head -n 1 "$T/port")
 sport=$((20000 + RANDOM % 10000))

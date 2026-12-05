@@ -459,12 +459,12 @@ esac
 # this script does not know gets no fence, so no machine folder.
 fence_os=unknown
 case "${RUST_CACHE_TEST_UNAME:-$(uname -s 2>/dev/null)}" in Linux) fence_os=landlock ;; Darwin) fence_os=seatbelt ;; MINGW*|MSYS*|CYGWIN*) fence_os=none ;; esac
-fence=() fence_why= fence_rps=()
+fence=() fence_why='' fence_rps=()
 # fence_build FOLDER...: the command prefix that runs a program able to write only those folders (each that exists, by
 # its physical path), in `fence`; fails with the reason in fence_why. On a host that needs no fence, `fence` is empty.
 fence_build() {
   local p rp rps=() scr py prof
-  fence=() fence_why= fence_rps=()
+  fence=() fence_why='' fence_rps=()
   [ "$fence_os" != none ] || return 0
   [ "$fence_os" != unknown ] || { fence_why="this script has no write fence for $(uname -s 2>/dev/null)"; return 1; }
   for p in "$@"; do
@@ -502,7 +502,7 @@ fence_build() {
 # through, does not hold; nor does one with no such folder to try. (`true >`, not `: >`: a redirect that fails on the
 # special builtin `:` ends a POSIX sh, measured in CI as exit 2 under Landlock.)
 fence_holds() {
-  local in=$1/.ff-fence-probe-$$ out= d g rc
+  local in=$1/.ff-fence-probe-$$ out='' d g rc
   [ "$fence_os" != none ] || return 0
   for d in "${HOME:-}" /var/tmp; do
     [ -n "$d" ] && [ -d "$d" ] && [ -w "$d" ] || continue
@@ -513,6 +513,7 @@ fence_holds() {
   done
   [ -n "$out" ] || { fence_why="there is no folder outside it to try a write in"; return 1; }
   rm -f "$in"
+  # shellcheck disable=SC2016  # $1 and $2 are the inner sh's arguments
   run_limited "$callsecs" "${fence[@]}" /bin/sh -c 'true > "$1" || exit 3; if (true > "$2") 2>/dev/null; then exit 4; fi; exit 0' sh "$in" "$out" >/dev/null 2>&1
   rc=$?
   if [ -f "$out" ]; then rm -f "$out"; rm -f "$in"; fence_why="a write outside the fence went through"; return 1; fi
@@ -638,7 +639,7 @@ brk_pid=$tmpd/sccache-breaker.pid brk_mark=$tmpd/sccache-breaker.tripped
 # machine's. Empty: the server takes the job's settings as they are.
 # Its TMPDIR is one the fence grants: sccache --start-server waits on a socket in a temp folder (/tmp when TMPDIR is
 # unset, as on the runners; w8297 CI saw the fenced server "did not start" under Landlock with it unset).
-srv_dir= srv_cap= srvfence=()
+srv_dir='' srv_cap='' srvfence=()
 # shellcheck disable=SC2329  # called by start and breaker_trip
 start_server() {
   if [ -n "$srv_dir" ]; then
@@ -817,7 +818,7 @@ if [ -n "$mach" ] && [ "$fence_os" != none ]; then
   if phys_dir "$mach"; then mach=$pdir; else warn "not using the machine's compile cache folder '$mach': it is a link or gone (w8297)"; mach=; fi
 fi
 if [ -n "$mach" ] && [ "$fence_os" != none ]; then
-  dtemp= dcache=
+  dtemp='' dcache=''
   if [ "$fence_os" = seatbelt ]; then
     dtemp=$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null) || dtemp=
     dcache=$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || dcache=

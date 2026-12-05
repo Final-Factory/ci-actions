@@ -12,6 +12,7 @@ import argparse
 import http.server
 import json
 import os
+import socketserver
 import threading
 import time
 
@@ -99,7 +100,14 @@ def main():
 
         do_PROPFIND = do_MKCOL
 
-    srv = http.server.ThreadingHTTPServer((a.bind, 0), Handler)
+    class Server(http.server.ThreadingHTTPServer):
+        # HTTPServer.server_bind asks getfqdn for its address, a reverse lookup that can take seconds on a macOS
+        # runner (w8297 CI: the port file not written within 5 s); the name is never used here.
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
+
+    srv = Server((a.bind, 0), Handler)
     srv.daemon_threads = True
     with open(a.port_file, "w") as f:
         f.write(str(srv.server_address[1]) + "\n")

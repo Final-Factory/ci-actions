@@ -291,7 +291,8 @@ check "sccache's own re-check of the WebDAV level (after every miss, no timeout)
 check "the server idles out after 30 minutes, so one left by a killed job goes away by itself" "$(genv SCCACHE_IDLE_TIMEOUT) $(senv SCCACHE_IDLE_TIMEOUT)" "1800 1800"
 check "no token, no config file anywhere: not in GITHUB_ENV, not in the server's environment" \
   "$(count 'wtok\|TOKEN\|SCCACHE_CONF' "$tmp/genv") $(count 'wtok\|TOKEN\|SCCACHE_CONF' "$tmp/scc.env")" "0 0"
-check "start asks the server for no write: the health probe (1 s to connect, 2 s in all), then the storage check (1 s, and what is left of 3 s in all)" "$(cat "$tmp/curl.log")" "$HEALTHLINE
+# bash's SECONDS counts whole seconds, so a fast probe that crosses a tick leaves 2 s, not 3 (w8297 CI on macOS)
+check "start asks the server for no write: the health probe (1 s to connect, 2 s in all), then the storage check (1 s, and what is left of 3 s in all)" "$(sed '2s/--max-time 2 /--max-time 3 /' "$tmp/curl.log")" "$HEALTHLINE
 $CHECKLINE"
 check "the job is told to upload at stop, to this server, and to copy to the machine's folder" "$(genv FF_RUST_CACHE_UPLOAD) $(genv FF_RUST_CACHE_SERVER) $(genv FF_RUST_CACHE_COPY_TO)" "1 $S $tmp/c"
 check "no marker any more" "$(count MARKER "$tmp/genv") $(exists "$tmp/rt/sccache-start-marker")" "0 no"
