@@ -30,7 +30,7 @@ fi
 mkdir -p "$T/store" "$T/src" "$T/mach"
 python3 -I "$here/fake-webdav.py" --bind "$addr" --root "$T/store" --log "$T/req.log" --stall-file "$T/stall" --port-file "$T/port" &
 spid=$!
-for _ in $(seq 1 50); do [ -s "$T/port" ] && break; sleep 0.1; done
+for _ in $(seq 1 300); do [ -s "$T/port" ] && break; sleep 0.1; done
 [ -s "$T/port" ] || { echo "the fake server did not start"; exit 1; }
 srv=http://$addr:$(head -n 1 "$T/port")
 sport=$((20000 + RANDOM % 10000))
@@ -46,7 +46,7 @@ for i in 2 3 4 5 6; do echo "pub fn f() -> u32 { k$((i - 1))::f() + 1 }" > "$T/s
 # jenv N EVENT REF [BREAKER_SECS]: the runner's environment for job N (a push to main gets what it needs to upload).
 # In a subshell.
 jenv() {
-  export RUNNER_TEMP=$T/rt-$1 GITHUB_ENV=$T/genv-$1 GITHUB_WORKSPACE=$T/ws GITHUB_EVENT_NAME=$2 GITHUB_REF=$3 \
+  export RUNNER_TEMP=$T/rt-$1 TMPDIR=$T/rt-$1 GITHUB_ENV=$T/genv-$1 GITHUB_WORKSPACE=$T/ws GITHUB_EVENT_NAME=$2 GITHUB_REF=$3 \
          GITHUB_REPOSITORY=Final-Factory/test RUNNER_OS=Test RUNNER_NAME=real-test FF_SCCACHE=$sccache FF_SCCACHE_PORT=$sport \
          SERVER=$srv FF_COMPILE_CACHE_DIR=$T/mach LOCAL_GB=1 \
          ACTIONS_ID_TOKEN_REQUEST_URL="$srv/oidc?api=1" ACTIONS_ID_TOKEN_REQUEST_TOKEN=reqtok.A-1 RUST_CACHE_BREAKER_SECS=${4:-5}
@@ -130,5 +130,6 @@ stop5=$(sed -n 's/^STOP //p' "$T/leg5.out")
 check "stop probes the server, finds it stuck, uploads nothing and says so" "$(grep -c 'nothing uploaded: the shared cache server .* does not answer' "$T/leg5.out") $(req "$m5" | grep -c '^PUT ')" "1 0"
 within "  and takes seconds, not minutes" "$stop5" 20
 
+[ "$fail" -eq 0 ] || { echo "what rust-cache said:"; grep -h "rust-cache" "$T"/leg*.out | sort -u | head -40; for e in "$T"/*/sccache-error.log; do [ -s "$e" ] && { echo "$e:"; tail -n 20 "$e"; }; done; }
 printf '\n%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

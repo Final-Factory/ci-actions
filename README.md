@@ -101,7 +101,7 @@ its own loopback is `local` too, so `rust-cache` does nothing there: point it at
 
 **The machine's config file.** FF Factory's daemon keeps one file in each runner's work folder, `<work folder>/.ff-compile-cache.env`
 (the work folder is the parent of `RUNNER_TEMP`, so `V:\ffw\r1\_work` for a `RUNNER_TEMP` of `V:\ffw\r1\_work\_temp`), with
-`KEY=value` lines for `FF_COMPILE_CACHE_URL`, `FF_COMPILE_CACHE_DIR`, `FF_COMPILE_CACHE_GB`, `FF_SCCACHE` and `FF_SCCACHE_PORT`.
+`KEY=value` lines for `FF_COMPILE_CACHE_URL`, `FF_COMPILE_CACHE_DIR`, `FF_COMPILE_CACHE_GB`, `FF_COMPILE_CACHE_FENCE` (Linux), `FF_SCCACHE` and `FF_SCCACHE_PORT`.
 `rust-cache` and `workspace` both read it first (`scripts/machine-config.sh`), so they see the same address and pick the same
 route, a change applies to the next job, and nothing on the runner is restarted. It is parsed, never sourced: only those five
 names are taken. A value is taken literally: no quote stripping (`"x"` keeps its quotes), a `$(...)` in it is text and is not
@@ -133,6 +133,15 @@ input and `FF_COMPILE_CACHE_URL=` (the way to opt out of the shared cache) win o
   (`the machine's cache folder ... held to N GB: evicted X`). The folder may pass `local-gb` while jobs run. The accepted
   risk: a tampered build can plant an entry that later builds on that machine reuse. A machine folder that is itself a link
   (a trailing slash does not hide one) is not used.
+  **Every process that touches the machine folder runs in a write fence (w8297)**, since a worker on an FF Factory machine
+  may plant a link in it: the sccache server, the copy and the trim may write only the machine folder and the job's own
+  folders (its temp folders, workspace and target). On Linux the fence is FF Factory's Landlock script, named by the
+  machine's config file (`FF_COMPILE_CACHE_FENCE`); a Linux runner without it, or where it does not hold, does not use
+  the machine folder (nor does a system other than Linux, macOS or Windows). On macOS it is `sandbox-exec`. Before the
+  server starts on the folder, a sweep inside the fence removes every link and hard-linked file in it; a sweep that does
+  not finish, or a folder that moved or kept a link, sends the job to its own folder instead. A job whose temp folder,
+  workspace or target is `/`, the home folder or holds the machine folder does not use it either. Windows has no fence:
+  see FF Factory's docs/ffu-sandboxes.md "The compile cache" (w8297, follow-up w8365).
   Pull request code runs as the same user on the same runner, so the machine folder is something a pull request can
   fill, and a push to `main` must not publish what is in it: nothing a pull request leaves in the machine folder is
   uploaded. (Processes of the same user can still tamper with the job's own folder and with the sccache binary, as they can
@@ -155,16 +164,16 @@ input and `FF_COMPILE_CACHE_URL=` (the way to opt out of the shared cache) win o
   120 seconds at most, never failing the job), so pull requests on this machine hit what the push built, and a machine
   that cannot reach the server (no upload) still builds its pull requests from a warm local cache. Each file is copied to
   `<k0>/<k1>/.sccachetmp-<key>-<pid>-<random>`, from inside that folder and only when every step to it is a real folder
-  (a link there counts the entry as failed), opened with noclobber under a random name, and hard-linked to the key when whole (`ln -n -P`: a link never
-  replaces what is at the key, nor follows a link at either name), then the temp name is removed (sccache removes that prefix itself, and never reads it as an
+  (a link there counts the entry as failed), opened with noclobber under a random name, and renamed over the key when whole (`mv -fT`, BSD `mv -fh`: a rename
+  replaces a link at the key and never follows it; w8297), and counted only when the temp name is gone (sccache removes that prefix itself, and never reads it as an
   entry), so a killed copy leaves no half entry under a key. Then the copy holds the machine folder to `local-gb`: stray temp
   files over an hour old go, then the oldest entries by modification time until it is under the limit. The trim lists
   only sccache's entry layout (`<k0>/<k1>/<64-hex key>` and `preprocessor/<k0>/<k1>/<key>`) with a `find` run from inside
   the folder that follows no link, and deletes each file from inside its own folder, so no link in the folder and no name with a
   newline in it takes a delete outside. These are checks, not locks: where a worker can write the folder (shared_lock off
   or warn on FF Factory machines), one that swaps a link in and out while the copy or trim runs can still redirect one
-  (review w8290, measured: 10 times in 16,595), as it can sccache's own writes and evictions; that is a known hole with a
-  follow-up. Where the folder is locked to workers, nothing in it changes under the trim but the jobs' own servers.
+  (review w8290, measured: 10 times in 16,595), as it can sccache's own writes; on macOS and Linux the write fence above keeps any such
+  redirect inside the machine folder and the job's own folders (w8297). Where the folder is locked to workers, nothing in it changes under the trim but the jobs' own servers.
   Two more effects of several servers on one folder: a server that starts deletes every `.sccachetmp*` file in the
   folder, so a copy running then loses those entries (counted failed), and a read-only server's hits do not refresh an
   entry's time, so entries only locked slots hit are evicted first. A `local-gb` of 0 or one that is not a number trims nothing.
@@ -172,8 +181,8 @@ input and `FF_COMPILE_CACHE_URL=` (the way to opt out of the shared cache) win o
   cost every uncached crate `SCCACHE_CACHE_READ_TIMEOUT_SECS` (3 s) on the build's critical path. So `start` also launches a small
   background loop under the job (`nohup`-style, off the step's output, its pid in `RUNNER_TEMP/sccache-breaker.pid`, ended by
   `stop`) that probes `$server/v1/health` every 5 seconds (1 s to connect, 2 in all). After 2 failures in a row it writes
-  `sccache-breaker.tripped` and restarts the job's sccache server on the same port with the same folder, mode and
-  limit, without the WebDAV and multi-level settings and the read timeout; clients in flight fall back to local compiles
+  `sccache-breaker.tripped` and restarts the job's sccache server on the same port with the same mode and limit, on the
+  same folder only after a fresh sweep of the machine folder succeeds (else on the job's own folder, w8297), without the WebDAV and multi-level settings and the read timeout; clients in flight fall back to local compiles
   (a stopped server does not fail a build). If the sccache server on the port is not shown to be this job's, it is left alone.
   `stop` then says the breaker tripped and uploads nothing, and still copies to the machine folder. Never fails the job.
 - **Keys never cross repositories.** `SCCACHE_WEBDAV_KEY_PREFIX` is `<owner>_<repo>` of the job's repository.

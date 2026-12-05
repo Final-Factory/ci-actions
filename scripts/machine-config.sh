@@ -3,12 +3,13 @@
 #
 # w7864. FF Factory's daemon keeps one file in each runner's work folder, `<work folder>/.ff-compile-cache.env` (the work
 # folder is the parent of RUNNER_TEMP). ff_machine_config reads it, so that a step sees the same FF_COMPILE_CACHE_URL,
-# FF_COMPILE_CACHE_DIR, FF_COMPILE_CACHE_GB, FF_SCCACHE and FF_SCCACHE_PORT whichever script it is: both pick the route from
+# FF_COMPILE_CACHE_DIR, FF_COMPILE_CACHE_GB, FF_COMPILE_CACHE_FENCE (w8297: the fence rust-cache.sh runs sccache in on Linux), FF_SCCACHE
+# and FF_SCCACHE_PORT whichever script it is: both pick the route from
 # the same address (cache-route.sh). Call it before anything reads those names. A change to the file reaches the next job,
 # and nothing is restarted.
 #
 # The file is parsed, never sourced. Plain KEY=value lines: no quotes, no spaces around `=`, and a value is taken literally
-# (quote characters stay in it, a `$(...)` is text and is not run). Only the five names are taken. A line with no value, a
+# (quote characters stay in it, a `$(...)` is text and is not run). Only the six names are taken. A line with no value, a
 # value with a control character (a CR or a tab as much as a line break), a comment and any other line are skipped. If a name
 # is on two lines the first one with a value wins. A name the environment already has is left alone, EMPTY TOO, so an explicit
 # variable, an action input and `FF_COMPILE_CACHE_URL=` (the way to opt out of the shared cache) win over the file. A missing
@@ -38,7 +39,7 @@ ff_machine_config() {
     case "$line" in *=*) ;; *) continue ;; esac
     k=${line%%=*} v=${line#*=}
     case "$k" in
-      FF_COMPILE_CACHE_URL|FF_COMPILE_CACHE_DIR|FF_COMPILE_CACHE_GB|FF_SCCACHE|FF_SCCACHE_PORT) ;;
+      FF_COMPILE_CACHE_URL|FF_COMPILE_CACHE_DIR|FF_COMPILE_CACHE_GB|FF_COMPILE_CACHE_FENCE|FF_SCCACHE|FF_SCCACHE_PORT) ;;
       *) continue ;;
     esac
     [ -n "$v" ] || continue

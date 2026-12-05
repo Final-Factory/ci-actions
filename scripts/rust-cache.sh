@@ -89,7 +89,7 @@
 #   connect) or 28 (timed out), after 3 failures in a row, and at the latest at UPLOAD_SECONDS (120). If the
 #   breaker tripped, nothing is uploaded. Then, on a write job with a machine folder (FF_RUST_CACHE_COPY_TO),
 #   the private folder's entries are copied there (each to <k0>/<k1>/.sccachetmp-<key>-<pid> first, a name
-#   sccache never reads as an entry, then hard-linked to its key), and the machine folder is trimmed to local-gb
+#   sccache never reads as an entry, then renamed to its key), and the machine folder is trimmed to local-gb
 #   (FF_RUST_CACHE_GB): the oldest files by mtime go first, and stray temp files over an hour old. All of it is
 #   bounded by RUST_CACHE_COPY_SECS (120). Neither step ever fails the job.
 #
@@ -99,7 +99,7 @@
 # GITHUB_WORKSPACE, GITHUB_ENV, CARGO_HOME, RUNNER_OS, RUNNER_NAME, RUNNER_TEMP, ACTIONS_ID_TOKEN_REQUEST_URL
 # and ACTIONS_ID_TOKEN_REQUEST_TOKEN (present only when the job has `id-token: write`), FFGHR_GIT_MIRROR (an
 # FFBox runner without an address is route local). From the machine: FF_COMPILE_CACHE_URL,
-# FF_COMPILE_CACHE_DIR, FF_COMPILE_CACHE_GB, FF_SCCACHE, FF_SCCACHE_PORT (the daemon's unique port for this
+# FF_COMPILE_CACHE_DIR, FF_COMPILE_CACHE_GB, FF_COMPILE_CACHE_FENCE (Linux: FF Factory's ff-landlock.py), FF_SCCACHE, FF_SCCACHE_PORT (the daemon's unique port for this
 # runner's sccache server; else a hash of the runner's name), from the environment or, for those it does not
 # have, from `<dirname RUNNER_TEMP>/.ff-compile-cache.env` (machine-config.sh). From the start step, for stop: FF_RUST_CACHE_ON,
 # FF_RUST_CACHE_UPLOAD, FF_RUST_CACHE_SERVER, FF_RUST_CACHE_COPY_TO, FF_RUST_CACHE_GB, FF_RUST_CACHE_SCC (the sccache it
@@ -164,7 +164,7 @@ ff_machine_config
 tmpd=${RUNNER_TEMP:-${TMPDIR:-/tmp}}
 
 case "${VERB:-}" in
-  start|stop) ;;
+  start|stop|_copy|_trim|_sweep|_mkdir) ;;
   *) echo "::error::rust-cache: verb must be start or stop, not '${VERB:-}'"; exit 2 ;;
 esac
 
@@ -345,7 +345,7 @@ into_sub() {
 # copy_files SRC DST COUNTFILE GB: copy the cache entries of SRC (the job's private folder) into DST (the machine's
 # folder) where DST has none yet. Each is written from inside its <k0>/<k1> folder (into_sub) to a fresh
 # .sccachetmp-<key>-<pid>-<random> name (random, and opened with noclobber, which refuses a regular file or a link to one there: review w8290 D3), a
-# name sccache never reads as an entry, and hard-linked to the key when whole: a copy that is killed leaves no half
+# name sccache never reads as an entry, and renamed to the key when whole: a copy that is killed leaves no half
 # entry under a key. Then DST is held to GB gigabytes (trim_files). "copied existed failed evicted" is kept in
 # COUNTFILE as it goes, as the run is under a time limit.
 copy_files() {
@@ -363,10 +363,13 @@ copy_files() {
       ex=$((ex + 1))
     else
       t=.sccachetmp-$ekey-$$-$RANDOM$RANDOM
-      # a hard link, not mv: link(2) never follows a link at the key's name and never replaces what is there, so a link a
-      # worker plants between the check above and here takes nothing outside (review w8290, measured with mv). -P links a
-      # link at the temp name itself, never the file it names (macOS ln follows one without it: review w8290, measured).
-      if (set -C; cat -- "$f" > "$t") 2>/dev/null && ln -n -P -- "$t" "$ekey" 2>/dev/null; then
+      # renamed over the name, never written through it: rename(2) replaces a link a worker plants at the key's name
+      # between the check above and here, never follows it (review w8290 had plain mv follow a link to a folder: -T and
+      # -h take the name as it is). Not a hard link, as before: the start step's sweep removes every file with two names,
+      # and took a copy's in flight (review w8297 round 5 S1, measured: 94 entries of 3000 lost, 20% of sweeps failed).
+      # counted only when the temp name is gone (uutils mv prints its help for -h and exits 0: review w8297 round 6)
+      if (set -C; cat -- "$f" > "$t") 2>/dev/null && { mv -fT -- "$t" "$ekey" 2>/dev/null || mv -fh -- "$t" "$ekey" 2>/dev/null; } \
+        && [ ! -e "$t" ] && [ ! -L "$t" ]; then
         n=$((n + 1))
       else
         fl=$((fl + 1))
@@ -422,6 +425,199 @@ trim_files() {
   cd / || return 0
 }
 
+# sweep_files DIR CF: run inside the narrow fence (the folder and a fresh folder of the fence's own, fence_dir) before
+# each start of the server:
+# removes every file in the folder with a second name (a hard link: one to a file outside, made before the workers'
+# fences refused them, w8297, would have the server write that file; sccache makes none, and the copy makes none since
+# review w8297 round 5 S1), and everything that is neither a file nor a folder
+# (a symbolic link, which then leads nowhere; a FIFO at CACHEDIR.TAG, which would hang the server's first read). find
+# -delete removes each by its name in the folder find holds open (review w8297 N1: `-exec rm {} +` resolved the path
+# again, so a folder swapped for a link meanwhile led the rm to files the fence granted). Then it
+# writes CACHEDIR.TAG as sccache 0.20.1 would, so the server, which rewrites it lazily (File::create, at its first
+# lookup) only when its bytes differ, finds it as it wants it and does not write it. The count in CF.
+# shellcheck disable=SC2329  # called through in_fence
+sweep_files() {
+  local n m
+  # It fails (and the folder is not used) unless it swept the folder it was given, by that physical path, and left no
+  # such entry behind (review w8297 round 4 S3: a folder swapped meanwhile was "swept" with nothing removed).
+  real_dir "$1" && [ "$rdir" = "$1" ] || return 1
+  cd -P -- "$rdir" 2>/dev/null && [ "$(pwd -P)" = "$1" ] || return 1
+  n=$(find . -xdev -type f -links +1 -print -delete 2>/dev/null | wc -l | tr -d ' ')
+  m=$(find . -xdev ! -type f ! -type d -print -delete 2>/dev/null | wc -l | tr -d ' ')
+  put_tag .
+  [ ! -d preprocessor ] || [ -L preprocessor ] || put_tag preprocessor
+  printf '%s\n' "$(( ${n:-0} + ${m:-0} ))" > "$2"
+  [ "$(pwd -P)" = "$1" ] && [ -z "$(find . -xdev \( -type f -links +1 -o ! -type f ! -type d \) -print 2>/dev/null | head -n 1)" ]
+}
+# put_tag DIR: DIR/CACHEDIR.TAG as sccache writes it (its disk cache's and its preprocessor cache's), unless it is so
+# already: written to a new temp file beside it (mktemp: O_EXCL, never through a link), then renamed over the old name,
+# which replaces a link there instead of following it (mv -T, GNU; -h, BSD: never into a folder a link leads to). Review
+# w8297 N2: a link planted between a remove and a write would have taken the write.
+put_tag() {
+  local t
+  if [ -f "$1/CACHEDIR.TAG" ] && [ ! -L "$1/CACHEDIR.TAG" ] && printf '%s\n' "$sctag" | cmp -s - "$1/CACHEDIR.TAG"; then return 0; fi
+  t=$(mktemp "$1/.ff-tag.XXXXXX" 2>/dev/null) || return 0
+  if printf '%s\n' "$sctag" > "$t" && { mv -fT -- "$t" "$1/CACHEDIR.TAG" 2>/dev/null || mv -fh -- "$t" "$1/CACHEDIR.TAG" 2>/dev/null; } && [ ! -e "$t" ]; then return 0; fi
+  rm -f -- "$t"
+}
+# CACHEDIR_TAG_CONTENTS of sccache 0.20.1 (src/lru_disk_cache/mod.rs), less its last newline.
+sctag=$(printf 'Signature: 8a477f597d28d172789f06886806bc55\n#\n# This file is a cache directory tag created by sccache.\n# For information about cache directory tags, see:\n#\thttps://bford.info/cachedir/')
+
+# The stop step's copy and trim of the machine's folder run as this script again, inside the fence (fence_build): VERB _copy
+# and _trim (and the start's _sweep), the function's arguments after it.
+case "$VERB" in
+  _copy) copy_files "$@"; exit 0 ;;
+  _trim) trim_files "$@"; exit 0 ;;
+  _sweep) sweep_files "$@"; exit ;;
+  _mkdir) mkdir -- "$1" 2>/dev/null; exit 0 ;;
+esac
+
+# ---- the fence (w8297) ---------------------------------------------------------------------------
+# Workers may write the machine's folder under shared_lock off or warn, and plant links in it: at CACHEDIR.TAG, which
+# sccache 0.20.1 rewrites with File::create (following a link) at a server's first lookup when its bytes differ, even
+# READ_ONLY; at a <k0> or <k1> folder, which its writes and evictions follow; or swapped in while the trim above runs.
+# Outside a fence, the server and the trim would write or delete wherever such a link leads, with the machine user's
+# rights. So on Linux and macOS every process that writes the machine's folder runs inside a write fence: the sccache
+# server (and the compilers it runs) may write only that folder and this job's own folders (its temp folders, its
+# workspace, an absolute CARGO_TARGET_DIR), the sweep, copy and trim only that folder and the job's temp folder. A link
+# there then leads nowhere else. The machine's folder is given to the fence by the physical path phys_dir checked, never
+# resolved again (fence_build's exact folder): a worker that swaps the folder itself for a link gets no fence around
+# where it leads (Linux: ff-landlock.py --rw-nofollow grants nothing for a link; macOS: Seatbelt checks the path a write
+# resolves to, which is then outside the profile's). Linux: FF Factory's ff-landlock.py (FF_COMPILE_CACHE_FENCE, from
+# the machine config: the daemon's own copy, which workers cannot write), run by python3 -I; macOS: sandbox-exec.
+# If the fence cannot be built or does not hold, the machine's folder is not used (fail closed): the job builds with
+# its own folder or none. Windows has none: a sandboxed (Low integrity) worker cannot make a junction or a hard link
+# to a folder or file it cannot write, nor a symbolic link at all, but it can move in one a Medium process made in its
+# own folder (all measured on GitHub's Windows runner, w8297), a route inside the runner port's, which a Low worker
+# reaches and lothsahn accepted (w8219; whether that covers this route waits on their word); a Windows runner fence is follow-up w8365. A system this script does not know gets no fence, so no machine folder.
+fence_os=unknown
+case "${RUST_CACHE_TEST_UNAME:-$(uname -s 2>/dev/null)}" in Linux) fence_os=landlock ;; Darwin) fence_os=seatbelt ;; MINGW*|MSYS*|CYGWIN*) fence_os=none ;; esac
+fence=() fence_why='' fence_rps=()
+# fence_build EXACT FOLDER...: the command prefix that runs a program able to write only those folders, in `fence`; fails
+# with the reason in fence_why. On a host that needs no fence, `fence` is empty. EXACT is the machine's folder, by the
+# physical path phys_dir gave: it must still resolve to itself (else it fails), and Linux's fence grants it without
+# following a link (--rw-nofollow), as every later run of the fence opens it again. Each other FOLDER (the job's own,
+# which workers cannot write) that exists is given by its physical path.
+fence_build() {
+  local ex=$1 p rp rps=() scr py prof
+  fence=() fence_why='' fence_rps=()
+  [ "$fence_os" != none ] || return 0
+  [ "$fence_os" != unknown ] || { fence_why="this script has no write fence for $(uname -s 2>/dev/null)"; return 1; }
+  for p in "$@"; do
+    [ -n "$p" ] && [ -d "$p" ] || continue
+    rp=$(cd -P -- "$p" 2>/dev/null && pwd -P) || continue
+    if [ "$p" = "$ex" ] && [ "$rp" != "$ex" ]; then fence_why="the machine's folder $ex is now a link (or under one), to $rp"; return 1; fi
+    case "$rp" in
+      /) fence_why="a folder to write is the root"; return 1 ;;
+      /*) ;;
+      *) continue ;;
+    esac
+    case "$rp" in *'"'*|*\\*|*[[:cntrl:]]*) fence_why="a folder to write has a quote, a backslash or a control character in its path ($rp)"; return 1 ;; esac
+    rps+=("$rp")
+  done
+  fence_rps=(${rps[@]+"${rps[@]}"})
+  case "$fence_os" in
+    landlock)
+      scr=${FF_COMPILE_CACHE_FENCE:-}
+      case "$scr" in /*) ;; *) fence_why="this machine's config names no fence (FF_COMPILE_CACHE_FENCE, FF Factory's ff-landlock.py)"; return 1 ;; esac
+      [ -f "$scr" ] && [ ! -L "$scr" ] || { fence_why="the fence FF_COMPILE_CACHE_FENCE ($scr) is not a file"; return 1; }
+      if [ -x /usr/bin/python3 ]; then py=/usr/bin/python3; else py=$(command -v python3 2>/dev/null) || { fence_why="no python3 to run the fence"; return 1; }; fi
+      fence=("$py" -I "$scr" --rw /dev --rw /proc)
+      for p in ${rps[@]+"${rps[@]}"}; do if [ "$p" = "$ex" ]; then fence+=(--rw-nofollow "$p"); else fence+=(--rw "$p"); fi; done
+      fence+=(--) ;;
+    seatbelt)
+      [ -x /usr/bin/sandbox-exec ] || { fence_why="no /usr/bin/sandbox-exec"; return 1; }
+      prof='(version 1)(allow default)(deny file-write*)'
+      prof="$prof"'(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/dtracehelper")'
+      prof="$prof"' (literal "/dev/random") (literal "/dev/urandom") (regex #"^/dev/fd/[0-9]+$"))'
+      for p in ${rps[@]+"${rps[@]}"}; do prof="$prof(allow file-write* (subpath \"$p\"))"; done
+      fence=(/usr/bin/sandbox-exec -p "$prof") ;;
+  esac
+}
+# fence_holds INSIDE [NEXT]: the fence lets a file be made in INSIDE (a folder it may write) and refuses one in a folder
+# outside it that this job can write (its home folder, else /var/tmp), and one in NEXT (the folder that holds the
+# machine's) when this job can write that and no grant covers it. A fence that does not run, or lets a write outside
+# through, does not hold; nor does one with no such folder to try. (`true >`, not `: >`: a redirect that fails on the
+# special builtin `:` ends a POSIX sh, measured in CI as exit 2 under Landlock.)
+fence_holds() {
+  local in=$1/.ff-fence-probe-$$ out='' nx='' d g rc
+  [ "$fence_os" != none ] || return 0
+  for d in "${HOME:-}" /var/tmp; do
+    [ -n "$d" ] && [ -d "$d" ] && [ -w "$d" ] || continue
+    d=$(cd -P -- "$d" 2>/dev/null && pwd -P) || continue
+    for g in ${fence_rps[@]+"${fence_rps[@]}"}; do case "$d/" in "$g"/*) d=; break ;; esac; done
+    [ -n "$d" ] || continue
+    out=$d/.ff-rust-cache-fence-probe-$$; break
+  done
+  [ -n "$out" ] || { fence_why="there is no folder outside it to try a write in"; return 1; }
+  d=${2:-}
+  if [ -n "$d" ] && [ -d "$d" ] && [ -w "$d" ] && d=$(cd -P -- "$d" 2>/dev/null && pwd -P); then
+    for g in ${fence_rps[@]+"${fence_rps[@]}"}; do case "$d/" in "$g"/*) d=; break ;; esac; done
+    [ -z "$d" ] || [ "$d/.ff-rust-cache-fence-probe-$$" = "$out" ] || nx=$d/.ff-rust-cache-fence-probe-$$
+  fi
+  rm -f "$in"
+  # shellcheck disable=SC2016  # $1, $2 and $3 are the inner sh's arguments
+  run_limited "$callsecs" "${fence[@]}" /bin/sh -c 'true > "$1" || exit 3; if (true > "$2") 2>/dev/null; then exit 4; fi; if [ -n "$3" ] && (true > "$3") 2>/dev/null; then exit 5; fi; exit 0' sh "$in" "$out" "$nx" >/dev/null 2>&1
+  rc=$?
+  if [ -f "$out" ] || { [ -n "$nx" ] && [ -f "$nx" ]; }; then
+    rm -f "$out"; [ -z "$nx" ] || rm -f "$nx"; rm -f "$in"; fence_why="a write outside the fence went through"; return 1
+  fi
+  rmdir "$out" 2>/dev/null   # the tests' stand-in fence refuses with a folder there
+  [ -z "$nx" ] || rmdir "$nx" 2>/dev/null
+  if [ ! -f "$in" ] || [ "$rc" -ne 0 ]; then rm -f "$in"; fence_why="the fence did not run (exit $rc)"; return 1; fi
+  rm -f "$in"
+}
+# phys_dir DIR: DIR's physical path in $pdir, only when neither DIR nor the folder that holds it is a link: its
+# grandparent's physical path and the two names (review w8297 round 3 B1: a link swapped in for the folder above, which
+# a macOS worker may write under sharedLock off or warn, would have moved the whole job to a folder of the worker's
+# choosing; the grandparent, FF Factory's root, no worker can write). fence_build takes that path as its exact folder and does not resolve it again: a link swapped in for DIR later
+# leads where no fence reaches (see "the fence" above); one swapped in before is refused here.
+pdir=
+phys_dir() {
+  local d b pp rp gp
+  d=$(dirname -- "$1") b=$(basename -- "$1")
+  gp=$(cd -P -- "$(dirname -- "$d")" 2>/dev/null && pwd -P) || return 1
+  pp=$(cd -P -- "$d" 2>/dev/null && pwd -P) || return 1
+  rp=$(cd -P -- "$1" 2>/dev/null && pwd -P) || return 1
+  [ "$pp" = / ] || [ "$pp" = "${gp%/}/$(basename -- "$d")" ] || return 1
+  [ "$rp" = "${pp%/}/$b" ] || return 1
+  pdir=$rp
+}
+# in_fence SECS VERB ARGS...: this script's VERB (_copy, _trim) under run_limited, inside `fence` when there is one.
+self=${BASH_SOURCE[0]}
+in_fence() {
+  local secs=$1 v=$2
+  shift 2
+  if [ "${#fence[@]}" -eq 0 ]; then
+    case "$v" in _copy) run_limited "$secs" copy_files "$@" ;; _trim) run_limited "$secs" trim_files "$@" ;; _sweep) run_limited "$secs" sweep_files "$@" ;; esac
+  else
+    run_limited "$secs" env VERB="$v" "${fence[@]}" bash "$self" "$@" >/dev/null
+  fi
+}
+# fence_dir: a new empty folder in the job's temp folder, in $fwd, the only one besides the machine's that the narrow
+# fence (the sweep, the copy, the trim) may write: their count and list files go there. Review w8297 N1: a fence that
+# granted all of the job's temp folder let a link swapped in for the machine's folder lead a delete there.
+fwd=
+fence_dir() {
+  fwd=$(mktemp -d "$tmpd/ff-fence.XXXXXX" 2>/dev/null) && [ -d "$fwd" ] && [ ! -L "$fwd" ] || { fence_why="no folder of its own could be made in $tmpd"; fwd=; return 1; }
+}
+# stop_fence DST: the fence for the stop step's copy and trim of DST (it and a new folder of its own, fence_dir), or a
+# warning and a failure when it cannot be built or does not hold. DST is the physical path the start step checked and
+# handed on; one that resolves to anything else now (the folder, or one that holds it, swapped for a link) is refused
+# (review w8297 S6).
+fdst=
+stop_fence() {
+  fdst=$1
+  if [ "$fence_os" != none ]; then
+    phys_dir "$1" && [ "$pdir" = "$1" ] || { warn "the machine's cache folder $1 is left as it is: it is a link, under one, or gone (w8297)"; return 1; }
+    fdst=$pdir
+  fi
+  if ! fence_dir || ! fence_build "$fdst" "$fwd" || ! fence_holds "$fwd" "$(dirname -- "$fdst")"; then
+    warn "the machine's cache folder $1 is left as it is: its write fence ${fence_why:-failed} (w8297)"
+    return 1
+  fi
+}
+
 # The entries of a disk cache folder in sccache's layout (<k0>/<k1>/<64-hex key>, preprocessor/<k0>/<k1>/<key>), counted
 # without following a link (find -P, the folder entered with cd -P): the stop step says how many this job added (w8290).
 count_entries() {
@@ -434,9 +630,11 @@ count_entries() {
 copy_main() {
   local src=${SCCACHE_DIR:-} dst=${FF_RUST_CACHE_COPY_TO:-} cf n ex fl ev rc
   [ -d "$src" ] && [ -d "$dst" ] || { say "nothing copied to the machine's cache folder: it or the job's own folder is gone"; return 0; }
-  cf=$tmpd/sccache-copy-$$.count
+  stop_fence "$dst" || return 0
+  cf=${fwd:-$tmpd}/sccache-copy-$$.count
+  printf '0 0 0 0\n' > "$cf"
   SECONDS=0
-  run_limited "$copysecs" copy_files "$src" "$dst" "$cf" "${FF_RUST_CACHE_GB:-}" 2>/dev/null
+  in_fence "$copysecs" _copy "$src" "$fdst" "$cf" "${FF_RUST_CACHE_GB:-}" 2>/dev/null
   rc=$?
   n=0 ex=0 fl=0 ev=0
   read -r n ex fl ev < "$cf" 2>/dev/null
@@ -451,10 +649,11 @@ copy_main() {
 trim_main() {
   local dst=${FF_RUST_CACHE_TRIM:-} cf ev rc
   [ -d "$dst" ] || return 0
-  cf=$tmpd/sccache-trim-$$.count
+  stop_fence "$dst" || return 0
+  cf=${fwd:-$tmpd}/sccache-trim-$$.count
   printf '0 0 0 0\n' > "$cf"
   SECONDS=0
-  run_limited "$copysecs" trim_files "$dst" "$cf" "${FF_RUST_CACHE_GB:-}" 2>/dev/null
+  in_fence "$copysecs" _trim "$fdst" "$cf" "${FF_RUST_CACHE_GB:-}" 2>/dev/null
   rc=$?
   ev=0
   read -r _ _ _ ev < "$cf" 2>/dev/null
@@ -480,8 +679,9 @@ who_json() {
 server_is_ours() {
   local b rest p want='' sep=:
   who_json || return 1
-  if [ -n "${SCCACHE_DIR:-}" ]; then
-    case "$wj" in *'"cache_location":"Local disk: '*"$SCCACHE_DIR"*) return 0 ;; esac
+  local sd=${srv_dir:-${SCCACHE_DIR:-}}
+  if [ -n "$sd" ]; then
+    case "$wj" in *'"cache_location":"Local disk: '*"$sd"*) return 0 ;; esac
   fi
   [ "${RUNNER_OS:-}" = Windows ] && sep=';'
   b=${wj#*'"basedirs":['}
@@ -500,6 +700,33 @@ server_is_ours() {
 # The breaker (see the header). The pid of the loop and its marker are in the runner's temp folder, where both
 # steps of the job find them.
 brk_pid=$tmpd/sccache-breaker.pid brk_mark=$tmpd/sccache-breaker.tripped
+# The server on the machine's folder (w8297): srv_dir and srv_cap are its folder and cap, given to the server alone, and
+# srvfence the fence it runs in. The job's own SCCACHE_DIR is then a folder of its own, so a server a client starts by
+# itself (the one it talks to has gone: idle timeout, a crash) starts outside the fence on that folder, never on the
+# machine's. Empty: the server takes the job's settings as they are.
+# Its TMPDIR is one the fence grants: sccache --start-server waits on a socket in a temp folder (/tmp when TMPDIR is
+# unset, as on the runners; w8297 CI saw the fenced server "did not start" under Landlock with it unset).
+srv_dir='' srv_cap='' srvfence=() sweepfence=() sweepfwd=
+# sweep_mach DIR: sweep_files on the machine's folder DIR in the narrow fence (before the server starts, and before
+# breaker_trip starts it again: a link moved in since is gone before it runs).
+sweep_mach() {
+  local n=0 rc
+  fence=(${sweepfence[@]+"${sweepfence[@]}"})
+  printf '0\n' > "$sweepfwd/sweep.count"
+  in_fence "$callsecs" _sweep "$1" "$sweepfwd/sweep.count" 2>/dev/null
+  rc=$?
+  read -r n < "$sweepfwd/sweep.count" 2>/dev/null; rm -f "$sweepfwd/sweep.count"
+  [ "${n:-0}" = 0 ] || warn "removed $n link(s) (a hard link, a symbolic link) or other non-file(s) from the machine's compile cache folder (w8297)"
+  return "$rc"
+}
+# shellcheck disable=SC2329  # called by start and breaker_trip
+start_server() {
+  if [ -n "$srv_dir" ]; then
+    run_limited "$startsecs" env SCCACHE_DIR="$srv_dir" SCCACHE_CACHE_SIZE="$srv_cap" TMPDIR="${TMPDIR:-$tmpd}" ${srvfence[@]+"${srvfence[@]}"} "$scc" --start-server
+  else
+    run_limited "$startsecs" "$scc" --start-server
+  fi
+}
 # shellcheck disable=SC2329  # run by breaker_loop
 breaker_trip() {
   local n=0
@@ -516,7 +743,9 @@ breaker_trip() {
   while [ "$n" -lt 3 ]; do
     n=$((n + 1))
     run_limited "$callsecs" "$scc" --stop-server >/dev/null 2>&1
-    run_limited "$startsecs" "$scc" --start-server >/dev/null 2>&1
+    # a sweep that did not finish: the server starts again on the job's own folder, not the machine's (review w8297 round 4)
+    [ -z "$srv_dir" ] || sweep_mach "$srv_dir" >/dev/null 2>&1 || { srv_dir=''; srvfence=(); }
+    start_server >/dev/null 2>&1
     # A client that found the server gone in that gap started one of its own, with the WebDAV settings.
     who_json || continue
     case "$wj" in *'"cache_location":"Multi-level'*) continue ;; esac
@@ -663,6 +892,22 @@ if [ "$remote" = 1 ] && [ "$write" = 1 ]; then
   fi
 fi
 
+# mkdir_in DIR: makes DIR when it is missing. With a fence (Linux, macOS) the last folder is made inside a fence that may
+# write only the folder that holds it, by the physical path phys_dir gave it (that folder and its parent no link): a link
+# swapped in for that folder meanwhile leads the mkdir nowhere, as for the server (review w8297 S6, round 3 B1: an
+# unfenced mkdir there made <X>/sccache wherever a swapped link led). The folders above it, which no fenced worker can
+# write, mkdir -p makes.
+mkdir_in() {
+  local d
+  [ ! -d "$1" ] || [ -L "$1" ] || return 0
+  [ "$fence_os" != none ] || { mkdir -p "$1" 2>/dev/null; return; }
+  d=$(dirname -- "$1")
+  mkdir -p "$d" 2>/dev/null && phys_dir "$d" || return 1
+  d=$pdir
+  fence_build "$d" "$d" && fence_holds "$d" "$(dirname -- "$d")" || return 1
+  in_fence "$callsecs" _mkdir "$d/$(basename -- "$1")" 2>/dev/null
+  [ -d "$1" ] && [ ! -L "$1" ]
+}
 # The local cache. `mach` is the machine's folder, which every job but a main push reads and writes directly
 # (w8290). A main push reads a fresh folder of its own instead, copied into `mach` at stop (see the header):
 # nothing a pull request wrote there can reach the shared cache.
@@ -672,8 +917,52 @@ while [ "${#mach}" -gt 1 ] && { [ "${mach%/}" != "$mach" ] || [ "${mach%\\}" != 
 if [ -n "$mach" ] && [ -L "$mach" ]; then
   # review w8290 D1: workers may write the folder's parent; the server and the trim below run outside any fence
   warn "the local compile cache folder '$mach' is a link; not using it"; mach=
-elif [ -n "$mach" ] && ! mkdir -p "$mach" 2>/dev/null; then
+elif [ -n "$mach" ] && [ "$fence_os" != none ] && [ -L "$(dirname -- "$mach")" ]; then
+  # review w8297 S6: the mkdir below runs outside any fence
+  warn "the folder that holds the local compile cache folder '$mach' is a link; not using it"; mach=
+elif [ -n "$mach" ] && ! mkdir_in "$mach"; then
   warn "cannot create the local compile cache folder '$mach'; not using it"; mach=
+fi
+# w8297: on Linux and macOS whatever writes the machine's folder runs in a write fence (see "the fence" above). Its server
+# may write that folder, this job's temp folders, its workspace and an absolute CARGO_TARGET_DIR set by now (where the
+# compilers it runs write: a target folder named only in .cargo/config.toml, or set by a later step, outside these is
+# not writable, and such a build fails); the sweep, and the stop step's copy and trim, run in a narrower one (the folder
+# and the job's temp folder). No fence: no machine folder.
+if [ -n "$mach" ] && [ "$fence_os" != none ]; then
+  if phys_dir "$mach"; then mach=$pdir; else warn "not using the machine's compile cache folder '$mach': it is a link or gone (w8297)"; mach=; fi
+fi
+if [ -n "$mach" ] && [ "$fence_os" != none ]; then
+  dtemp='' dcache=''
+  if [ "$fence_os" = seatbelt ]; then
+    dtemp=$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null) || dtemp=
+    dcache=$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null) || dcache=
+  fi
+  tdir=${CARGO_TARGET_DIR:-}; case "$tdir" in /*) ;; *) tdir= ;; esac
+  # one not made yet would get no grant, and the fenced compilers could not write it (review w8297 round 3)
+  [ -z "$tdir" ] || [ -e "$tdir" ] || mkdir -p "$tdir" 2>/dev/null
+  mup=$(dirname -- "$mach")
+  # The server's grants are the job's own folders: one that is / or the home folder, or holds the machine folder, would
+  # grant far more, so such a job does not use the folder (review w8297 round 5 S3: they were taken on trust).
+  wide=
+  for g in "$tmpd" "${TMPDIR:-}" "${GITHUB_WORKSPACE:-}" "$tdir"; do
+    [ -n "$g" ] || continue
+    gp=$(cd -P -- "$g" 2>/dev/null && pwd -P) || gp=$g
+    hp=$(cd -P -- "${HOME:-/nonexistent}" 2>/dev/null && pwd -P) || hp=
+    case "$gp" in /|"$hp"|"$hp"/) wide=$g ;; esac
+    case "$mach/" in "${gp%/}"/*) wide=$g ;; esac
+  done
+  if [ -n "$wide" ]; then
+    warn "not using the machine's compile cache folder '$mach': the job's folder '$wide' is / or the home folder or holds it (w8297)"; mach=
+  elif fence_dir && sweepfwd=$fwd && fence_build "$mach" "$fwd" && fence_holds "$fwd" "$mup" && sweepfence=("${fence[@]}") \
+    && fence_build "$mach" "$tmpd" "${TMPDIR:-}" "${GITHUB_WORKSPACE:-}" "$tdir" "$dtemp" "$dcache" && fence_holds "$tmpd" "$mup"; then
+    srvfence=("${fence[@]}")
+    # The server may not write the tag (the sweep wrote it as it wants it): on macOS, where a rule can name one file.
+    [ "$fence_os" != seatbelt ] || srvfence[2]="${srvfence[2]}(deny file-write* (literal \"$mach/CACHEDIR.TAG\") (literal \"$mach/preprocessor/CACHEDIR.TAG\"))"
+    # a sweep that did not finish (its time limit) leaves the folder unused (review w8297 round 3)
+    sweep_mach "$mach" || { warn "not using the machine's compile cache folder '$mach': its sweep did not finish, or the folder moved or kept a link (w8297)"; mach=; }
+  else
+    warn "not using the machine's compile cache folder '$mach': its write fence ${fence_why:-failed} (w8297)"; mach=
+  fi
 fi
 ldir=$mach
 copyto=
@@ -728,7 +1017,15 @@ mode=READ_WRITE
 cap="${gb}G"
 trim=
 if [ -n "$ldir" ] && [ -z "$copyto" ] && [ "$ldir" = "$mach" ]; then cap=1000000G; trim=$mach; fi
-if [ -n "$ldir" ]; then
+if [ -n "$ldir" ] && [ "$ldir" = "$mach" ] && [ "${#srvfence[@]}" -gt 0 ]; then
+  # w8297: the machine's folder is the fenced server's alone (start_server); the job's own settings name a folder of its own.
+  srv_dir=$ldir srv_cap=$cap
+  own=$tmpd/sccache-own-cache
+  mkdir -p "$own" 2>/dev/null
+  setenv SCCACHE_DIR "$(nativepath "$own")"
+  setenv SCCACHE_CACHE_SIZE "${gb}G"
+  setenv SCCACHE_LOCAL_RW_MODE "$mode"
+elif [ -n "$ldir" ]; then
   setenv SCCACHE_DIR "$(nativepath "$ldir")"
   setenv SCCACHE_CACHE_SIZE "$cap"
   setenv SCCACHE_LOCAL_RW_MODE "$mode"
@@ -780,7 +1077,7 @@ setenv RUSTC_WRAPPER "$wrapper"
 
 # The exit status of --start-server is the check: a client that cannot start its server exits non-zero (or
 # is killed at its time limit), while --show-stats would exit 0 with zero counts either way.
-if run_limited "$startsecs" "$scc" --start-server >/dev/null 2>&1; then
+if start_server >/dev/null 2>&1; then
   printf 'FF_RUST_CACHE_ON=1\n' >> "$genv"
   putenv FF_RUST_CACHE_SCC "$scc"
   if [ "$upload" = 1 ]; then
@@ -806,6 +1103,7 @@ if run_limited "$startsecs" "$scc" --start-server >/dev/null 2>&1; then
   if [ -n "$ldir" ]; then
     lsum="$ldir ($mode)"
     [ "$ldir" != "$mach" ] && lsum="$lsum, the job's own"
+    [ -n "$srv_dir" ] && lsum="$lsum, its server in a write fence (w8297)"
   fi
   if [ "$remote" = 1 ]; then
     rsum="$server (READ_ONLY)"
