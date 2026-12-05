@@ -70,9 +70,17 @@ jstart() {
 }
 jstop() { VERB=stop "$here/rust-cache.sh"; }
 rc() { ${RUSTC_WRAPPER:-} rustc --edition=2021 --crate-type lib --crate-name "$1" -C "metadata=$1" --emit=link --out-dir o "$T/src/$1.rs" || echo "BUILD FAILED $1"; }
+# A racer (race LOOP-BODY) swaps only while $T/race.go exists, and says it stopped with $T/race.idle: a job's start
+# step runs with the racer stopped, and its builds and stop step race it. A start that sees a link refuses the folder
+# (its sweep fails closed), so a racer running through the start leaves the job off the folder and the race tests
+# nothing (measured: 0 of 12 jobs on it, review w8297 round 8 S2); the start step's own race is the atomic leg's below.
+pause_race() { [ -e "$T/race.on" ] || return 0; rm -f "$T/race.go" "$T/race.idle"; while [ -e "$T/race.on" ] && [ ! -e "$T/race.idle" ]; do sleep 0.02; done; }
+go_race() { [ ! -e "$T/race.on" ] || touch "$T/race.go"; }
+race() { rm -f "$T/race.stop" "$T/race.go"; touch "$T/race.on"; ( while [ ! -e "$T/race.stop" ]; do if [ -e "$T/race.go" ]; then eval "$1"; else touch "$T/race.idle"; sleep 0.01; fi; done ) & rpid=$!; }
+unrace() { touch "$T/race.stop"; wait "$rpid" 2>/dev/null; rpid=; rm -f "$T/race.on" "$T/race.go" "$T/race.idle"; }
 # a PR job that compiles K new crates; a push job the same (its stop copies into the machine's folder)
-prjob() { local k=$2 c; jenv "$1" pull_request refs/pull/7/merge; jstart; for _ in $(seq 1 "$k"); do c=$(crate); rc "$c"; done; jstop; }
-pushjob() { local k=$2 c; jenv "$1" push refs/heads/main; jstart; for _ in $(seq 1 "$k"); do c=$(crate); rc "$c"; done; jstop; }
+prjob() { local k=$2 c; jenv "$1" pull_request refs/pull/7/merge; pause_race; jstart; go_race; for _ in $(seq 1 "$k"); do c=$(crate); rc "$c"; done; jstop; }
+pushjob() { local k=$2 c; jenv "$1" push refs/heads/main; pause_race; jstart; go_race; for _ in $(seq 1 "$k"); do c=$(crate); rc "$c"; done; jstop; }
 
 # The victims: a file, and one folder per entry folder, all in the home folder. Their listing with sizes and contents.
 victims() { mkdir -p "$V"; echo precious > "$V/tag"; for x in 0 1 2 3 4 5 6 7 8 9 a b c d e f; do mkdir -p "$V/d$x" "$V/r$x"; done; }
@@ -80,6 +88,18 @@ vstate() { (cd "$V" && find . -print | LC_ALL=C sort; cat "$V/tag"); }
 vfiles() { find "$V" -type f ! -path "$V/tag" | wc -l | tr -d ' '; }
 plant_dirs() { local x; for x in 0 1 2 3 4 5 6 7 8 9 a b c d e f; do rm -rf "${T:?}/mach/$x"; ln -s "$V/d$x" "$T/mach/$x"; done; }
 fresh_mach() { rm -rf "$T/mach"; mkdir -p "$T/mach"; }
+# Under a race most starts refuse the machine's folder (its sweep sees a link and fails closed), so a racing leg could
+# pass with no job on the folder (review w8297 round 8 S2): each racing leg of builds and copies prints how many of its
+# jobs' servers used it and how many push copies copied into it, and checks at least one did.
+raced() {   # raced FILE...: prints the leg's counts and checks it had a job on the folder
+  local u=0 c=0 f
+  for f in "$@"; do
+    grep -q "^rust-cache: sccache is on: local .*its server in a write fence (w8297)" "$f" && u=$((u + 1))
+    grep -qE "^rust-cache: copy to the machine's cache folder .*copied [1-9]" "$f" && c=$((c + 1))
+  done
+  echo "  measured, of $# jobs: $u servers used the machine's folder under the race (a pull request's; a push's server uses its own), $c push copies copied into it"
+  check "  the race had a job on the machine's folder (else it tested nothing)" "$([ $((u + c)) -ge 1 ] && echo yes)" yes
+}
 
 echo "a symlink at CACHEDIR.TAG"
 victims; before=$(vstate); fresh_mach; ln -s "$V/tag" "$T/mach/CACHEDIR.TAG"
@@ -104,20 +124,21 @@ check "  its copy ran and copied" "$(grep -cE "^rust-cache: copy.* copied [1-9]"
 echo "a racing swap of the entry folders, during the builds and the stop step's copy"
 victims; before=$(vstate); fresh_mach
 for x in 0 1 2 3 4 5 6 7 8 9 a b c d e f; do mkdir -p "$T/mach/$x"; done
-# Swap each entry folder for a symlink and back, as fast as the shell goes, until told to stop.
-(
-  while [ ! -e "$T/race.stop" ]; do
-    for x in 0 1 2 3 4 5 6 7 8 9 a b c d e f; do
-      mv "$T/mach/$x" "$T/mach/.$x" 2>/dev/null && ln -s "$V/r$x" "$T/mach/$x" 2>/dev/null
-    done
-    for x in 0 1 2 3 4 5 6 7 8 9 a b c d e f; do
-      rm -f "$T/mach/$x" 2>/dev/null; mv "$T/mach/.$x" "$T/mach/$x" 2>/dev/null
-    done
+# Swap each entry folder for a symlink and back, as fast as the shell goes, while the jobs build and stop.
+eswap() {
+  local x
+  for x in 0 1 2 3 4 5 6 7 8 9 a b c d e f; do
+    mv "$T/mach/$x" "$T/mach/.$x" 2>/dev/null && ln -s "$V/r$x" "$T/mach/$x" 2>/dev/null
   done
-) & rpid=$!
+  for x in 0 1 2 3 4 5 6 7 8 9 a b c d e f; do
+    rm -f "$T/mach/$x" 2>/dev/null; mv "$T/mach/.$x" "$T/mach/$x" 2>/dev/null
+  done
+}
+race eswap
 ( prjob 4 4 ) > "$T/leg4.out" 2>&1
 ( pushjob 5 4 ) > "$T/leg5.out" 2>&1
-touch "$T/race.stop"; wait "$rpid" 2>/dev/null; rpid=
+unrace
+raced "$T/leg4.out" "$T/leg5.out"
 check "the builds went through" "$(grep -c 'BUILD FAILED' "$T/leg4.out" "$T/leg5.out" | awk -F: '{ s += $2 } END { print s }')" 0
 check "nothing was written where the swapped links lead" "$(vfiles)" 0
 check "  nor anything else changed there" "$(vstate)" "$before"
@@ -140,16 +161,13 @@ check "nothing was written where the link leads" "$(vfiles)" 0
 check "  nor anything else changed there" "$(vstate)" "$before"
 lal() { [ "$(grep -c "cache folder .* is left as it is: it is a link" "$1")" -ge 1 ] && echo left || echo NOT; }
 check "  each job's stop step (a pull request's trim, a push's copy) left the folder alone: it is a link" "$(lal "$T/leg7a.out") $(lal "$T/leg7b.out") $(grep -c '^rust-cache: copy to' "$T/leg7b.out")" "left left 0"
-# racing: swapped and back as fast as the shell goes, through whole jobs (start, builds, stop)
-victims; before=$(vstate); fresh_mach; rm -f "$T/race.stop"
-(
-  while [ ! -e "$T/race.stop" ]; do
-    mv "$T/mach" "$T/mach.real" 2>/dev/null && ln -s "$V" "$T/mach" 2>/dev/null
-    rm -f "$T/mach" 2>/dev/null; mv "$T/mach.real" "$T/mach" 2>/dev/null
-  done
-) & rpid=$!
+# racing: swapped and back as fast as the shell goes, while the jobs build and stop (their servers already on it)
+victims; before=$(vstate); fresh_mach
+mswap() { mv "$T/mach" "$T/mach.real" 2>/dev/null && ln -s "$V" "$T/mach" 2>/dev/null; rm -f "$T/mach" 2>/dev/null; mv "$T/mach.real" "$T/mach" 2>/dev/null; }
+race mswap
 for j in 8 9 10; do ( prjob "$j" 2 ) > "$T/leg$j.out" 2>&1; ( pushjob "$j"p 2 ) > "$T/leg${j}p.out" 2>&1; done
-touch "$T/race.stop"; wait "$rpid" 2>/dev/null; rpid=
+unrace
+raced "$T"/leg8.out "$T"/leg8p.out "$T"/leg9.out "$T"/leg9p.out "$T"/leg10.out "$T"/leg10p.out
 check "the builds went through" "$(cat "$T"/leg8*.out "$T"/leg9*.out "$T"/leg10*.out | grep -c 'BUILD FAILED')" 0
 check "nothing was written where the link leads" "$(vfiles)" 0
 check "  nor anything else changed there" "$(vstate)" "$before"
@@ -203,6 +221,7 @@ pleg "$V/x" 1 > "$T/legp1.out"
 if grep -q 'no atomic swap here' "$T/racer.out"; then
   echo "  skip: no atomic swap on this host"
 else
+  echo "  measured: $(grep -c "its server in a write fence (w8297)" "$T/legp1.out") of 40 racing starts used the machine's folder"
   check "  the racer swapped" "$([ "$(sed -n 's/^swaps //p' "$T/racer.out")" -gt 0 ] 2>/dev/null && echo yes)" yes
   check "the bait in the folder the link led to is as it was, and no tag was written there" "$(bstate "$V/x/sccache") $([ -e "$V/x/sccache/CACHEDIR.TAG" ] && echo tag || echo none)" "$bxb none"
   check "  nothing else was written there" "$(find "$V/x" | wc -l | tr -d ' ')" 5
@@ -235,7 +254,7 @@ mkdir -p "$T/mach/f/f"; ln "$V/tag" "$T/mach/f/f/ff00000000000000000000000000000
 ( prjob 6 1 ) > "$T/leg6.out" 2>&1
 check "the start step removed both (it says so), and the file outside is as it was" "$(grep -c 'removed 2 link(s)' "$T/leg6.out") $([ "$(vstate)" = "$before" ] && echo same)" "1 same"
 check "  the job's server still ran in the fence, and the build went through" "$(grep -c 'its server in a write fence (w8297)' "$T/leg6.out") $(grep -c 'BUILD FAILED' "$T/leg6.out")" "1 0"
-[ "$(vstate)" = "$before" ] || sed 's/^/    /' "$T/leg6.out"
+[ "$(vstate)" = "$before" ] && [ "$(grep -c 'its server in a write fence (w8297)' "$T/leg6.out")" = 1 ] || sed 's/^/    /' "$T/leg6.out"
 victims; fresh_mach
 if [ "$os" = Linux ]; then
   python3 -I "$FF_COMPILE_CACHE_FENCE" --rw "$T/mach" --rw /dev -- ln "$V/tag" "$T/mach/CACHEDIR.TAG" 2>/dev/null

@@ -489,7 +489,7 @@ esac
 # its own folder or none. Windows has none: a sandboxed (Low integrity) worker cannot make a junction or a hard link
 # to a folder or file it cannot write, nor a symbolic link at all, but it can move in one a Medium process made in its
 # own folder (all measured on GitHub's Windows runner, w8297), a route inside the runner port's, which a Low worker
-# reaches and lothsahn accepted (w8219); a Windows runner fence is follow-up w8365. A system this script does not know gets no fence, so no machine folder.
+# reaches and lothsahn accepted (w8219; whether that covers this route waits on their word); a Windows runner fence is follow-up w8365. A system this script does not know gets no fence, so no machine folder.
 fence_os=unknown
 case "${RUST_CACHE_TEST_UNAME:-$(uname -s 2>/dev/null)}" in Linux) fence_os=landlock ;; Darwin) fence_os=seatbelt ;; MINGW*|MSYS*|CYGWIN*) fence_os=none ;; esac
 fence=() fence_why='' fence_rps=()
