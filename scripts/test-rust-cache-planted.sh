@@ -122,6 +122,35 @@ check "the builds went through" "$(grep -c 'BUILD FAILED' "$T/leg4.out" "$T/leg5
 check "nothing was written where the swapped links lead" "$(vfiles)" 0
 check "  nor anything else changed there" "$(vstate)" "$before"
 
+echo "the machine's folder itself swapped for a link to the home folder's victims (review w8297 B1)"
+# after the start step: the running server, the builds and the stop step's copy go by the folder's path
+victims; before=$(vstate); fresh_mach
+swapjob() {   # swapjob N EVENT REF: the folder is swapped after the start step
+  jenv "$1" "$2" "$3"; jstart
+  mv "$T/mach" "$T/mach.real" && ln -s "$V" "$T/mach"
+  for _ in 1 2 3; do c=$(crate); rc "$c"; done
+  jstop
+  rm -f "$T/mach"; mv "$T/mach.real" "$T/mach"
+}
+( swapjob 7 pull_request refs/pull/7/merge; swapjob 7p push refs/heads/main ) > "$T/leg7.out" 2>&1
+check "the builds went through" "$(grep -c 'BUILD FAILED' "$T/leg7.out")" 0
+check "nothing was written where the link leads" "$(vfiles)" 0
+check "  nor anything else changed there" "$(vstate)" "$before"
+check "  each stop step (a trim, a copy) left the folder alone: it is a link" "$(grep -c "cache folder .* is left as it is: it is a link" "$T/leg7.out")" 2
+# racing: swapped and back as fast as the shell goes, through whole jobs (start, builds, stop)
+victims; before=$(vstate); fresh_mach; rm -f "$T/race.stop"
+(
+  while [ ! -e "$T/race.stop" ]; do
+    mv "$T/mach" "$T/mach.real" 2>/dev/null && ln -s "$V" "$T/mach" 2>/dev/null
+    rm -f "$T/mach" 2>/dev/null; mv "$T/mach.real" "$T/mach" 2>/dev/null
+  done
+) & rpid=$!
+for j in 8 9 10; do ( prjob "$j" 2 ) > "$T/leg$j.out" 2>&1; ( pushjob "$j"p 2 ) > "$T/leg${j}p.out" 2>&1; done
+touch "$T/race.stop"; wait "$rpid" 2>/dev/null; rpid=
+check "the builds went through" "$(cat "$T"/leg8*.out "$T"/leg9*.out "$T"/leg10*.out | grep -c 'BUILD FAILED')" 0
+check "nothing was written where the link leads" "$(vfiles)" 0
+check "  nor anything else changed there" "$(vstate)" "$before"
+
 echo "control: the same plants with sccache started as before w8297 (no fence), so the test can fail"
 victims; fresh_mach; ln -s "$V/tag" "$T/mach/CACHEDIR.TAG"; plant_dirs
 mkdir -p "$T/ws/o"
@@ -141,7 +170,7 @@ victims; before=$(vstate); fresh_mach
 ln "$V/tag" "$T/mach/CACHEDIR.TAG"
 mkdir -p "$T/mach/f/f"; ln "$V/tag" "$T/mach/f/f/ff00000000000000000000000000000000000000000000000000000000000000"
 ( prjob 6 1 ) > "$T/leg6.out" 2>&1
-check "the start step removed both (it says so), and the file outside is as it was" "$(grep -c 'removed 2 file(s) with a second name' "$T/leg6.out") $([ "$(vstate)" = "$before" ] && echo same)" "1 same"
+check "the start step removed both (it says so), and the file outside is as it was" "$(grep -c 'removed 2 link(s)' "$T/leg6.out") $([ "$(vstate)" = "$before" ] && echo same)" "1 same"
 check "  the job's server still ran in the fence, and the build went through" "$(grep -c 'its server in a write fence (w8297)' "$T/leg6.out") $(grep -c 'BUILD FAILED' "$T/leg6.out")" "1 0"
 [ "$(vstate)" = "$before" ] || sed 's/^/    /' "$T/leg6.out"
 victims; fresh_mach

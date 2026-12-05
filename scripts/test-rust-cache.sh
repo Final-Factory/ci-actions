@@ -137,7 +137,7 @@ cat > "$tmp/fakefence.py" <<'FAKE'
 import os, sys
 a = sys.argv[1:]
 i = a.index('--')
-rw = [a[j + 1] for j in range(i) if a[j] == '--rw']
+rw = [a[j + 1] for j in range(i) if a[j] in ('--rw', '--rw-nofollow')]
 for x in a[i + 1:]:
     if '.ff-rust-cache-fence-probe-' in x and not any(x.startswith(r + '/') for r in rw):
         os.makedirs(x, exist_ok=True)
