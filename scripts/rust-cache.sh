@@ -701,7 +701,7 @@ case "$gb" in ''|*[!0-9]*) gb=0 ;; *) [ "${#gb}" -le 6 ] && gb=$((10#$gb)) || gb
 
 # Every local level is written (w8290), the machine's folder and a job's own alike. A job's own folder is its server's
 # to trim (local-gb). The machine's folder is not: workers can write in it, and sccache's eviction, outside any fence,
-# deletes by the paths it indexed, through any link a worker swapped in after (review w8290 D1/D2, measured). So on
+# deletes by the paths it indexed, through any link a worker swapped in after (review w8290 D1/D2; read from the sccache 0.20.1 source). So on
 # the machine's folder the server's cap is far above anything the folder reaches (it never evicts) and stop holds the
 # folder to local-gb with find, which refuses links (trim_files).
 mode=READ_WRITE
