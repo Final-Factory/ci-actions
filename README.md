@@ -101,7 +101,7 @@ its own loopback is `local` too, so `rust-cache` does nothing there: point it at
 
 **The machine's config file.** FF Factory's daemon keeps one file in each runner's work folder, `<work folder>/.ff-compile-cache.env`
 (the work folder is the parent of `RUNNER_TEMP`, so `V:\ffw\r1\_work` for a `RUNNER_TEMP` of `V:\ffw\r1\_work\_temp`), with
-`KEY=value` lines for `FF_COMPILE_CACHE_URL`, `FF_COMPILE_CACHE_DIR`, `FF_COMPILE_CACHE_GB`, `FF_SCCACHE` and `FF_SCCACHE_PORT`.
+`KEY=value` lines for `FF_COMPILE_CACHE_URL`, `FF_COMPILE_CACHE_DIR`, `FF_COMPILE_CACHE_GB`, `FF_COMPILE_CACHE_FENCE` (Linux), `FF_SCCACHE` and `FF_SCCACHE_PORT`.
 `rust-cache` and `workspace` both read it first (`scripts/machine-config.sh`), so they see the same address and pick the same
 route, a change applies to the next job, and nothing on the runner is restarted. It is parsed, never sourced: only those five
 names are taken. A value is taken literally: no quote stripping (`"x"` keeps its quotes), a `$(...)` in it is text and is not
@@ -172,7 +172,7 @@ input and `FF_COMPILE_CACHE_URL=` (the way to opt out of the shared cache) win o
   the folder that follows no link, and deletes each file from inside its own folder, so no link in the folder and no name with a
   newline in it takes a delete outside. These are checks, not locks: where a worker can write the folder (shared_lock off
   or warn on FF Factory machines), one that swaps a link in and out while the copy or trim runs can still redirect one
-  (review w8290, measured: 10 times in 16,595), as it can sccache's own writes; the write fence above keeps any such
+  (review w8290, measured: 10 times in 16,595), as it can sccache's own writes; on macOS and Linux the write fence above keeps any such
   redirect inside the machine folder and the job's own folders (w8297). Where the folder is locked to workers, nothing in it changes under the trim but the jobs' own servers.
   Two more effects of several servers on one folder: a server that starts deletes every `.sccachetmp*` file in the
   folder, so a copy running then loses those entries (counted failed), and a read-only server's hits do not refresh an

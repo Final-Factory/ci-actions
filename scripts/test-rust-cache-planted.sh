@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # test-rust-cache-planted.sh SCCACHE -- w8297: links a worker planted in the machine's compile cache folder lead no
 # process of the runner's anywhere else. With a real sccache (the pinned 0.20.1) and rustc, through rust-cache.sh as a
-# pull request and a push to main, on a Linux or macOS host (Windows refuses a sandboxed worker such links: rust-cache.sh's
-# fence comment). Plants, before or during the job:
+# pull request and a push to main, on a Linux or macOS host (Windows has no runner fence, and a sandboxed worker there can move in a
+# link a Medium process made: rust-cache.sh's fence comment). Plants, before or during the job:
 #   - a symlink at CACHEDIR.TAG, which sccache rewrites at start;
 #   - symlinks for the folders entries go in (0-f), so sccache's puts would land outside;
 #   - a racing swap of those folders between a real folder and a symlink, during the builds and the stop step's copy;
@@ -73,7 +73,8 @@ rc() { ${RUSTC_WRAPPER:-} rustc --edition=2021 --crate-type lib --crate-name "$1
 # A racer (race LOOP-BODY) swaps only while $T/race.go exists, and says it stopped with $T/race.idle: a job's start
 # step runs with the racer stopped, and its builds and stop step race it. A start that sees a link refuses the folder
 # (its sweep fails closed), so a racer running through the start leaves the job off the folder and the race tests
-# nothing (measured: 0 of 12 jobs on it, review w8297 round 8 S2); the start step's own race is the atomic leg's below.
+# nothing (measured: 0 of 12 jobs on it, review w8297 round 8 S2); the legs that race the start step on purpose (the
+# swap into the job's temp folder against the sweep, and the atomic leg) test its refusal, not a server on the folder.
 pause_race() { [ -e "$T/race.on" ] || return 0; rm -f "$T/race.go" "$T/race.idle"; while [ -e "$T/race.on" ] && [ ! -e "$T/race.idle" ]; do sleep 0.02; done; }
 go_race() { [ ! -e "$T/race.on" ] || touch "$T/race.go"; }
 race() { rm -f "$T/race.stop" "$T/race.go"; touch "$T/race.on"; ( while [ ! -e "$T/race.stop" ]; do if [ -e "$T/race.go" ]; then eval "$1"; else touch "$T/race.idle"; sleep 0.01; fi; done ) & rpid=$!; }

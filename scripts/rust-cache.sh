@@ -99,7 +99,7 @@
 # GITHUB_WORKSPACE, GITHUB_ENV, CARGO_HOME, RUNNER_OS, RUNNER_NAME, RUNNER_TEMP, ACTIONS_ID_TOKEN_REQUEST_URL
 # and ACTIONS_ID_TOKEN_REQUEST_TOKEN (present only when the job has `id-token: write`), FFGHR_GIT_MIRROR (an
 # FFBox runner without an address is route local). From the machine: FF_COMPILE_CACHE_URL,
-# FF_COMPILE_CACHE_DIR, FF_COMPILE_CACHE_GB, FF_SCCACHE, FF_SCCACHE_PORT (the daemon's unique port for this
+# FF_COMPILE_CACHE_DIR, FF_COMPILE_CACHE_GB, FF_COMPILE_CACHE_FENCE (Linux: FF Factory's ff-landlock.py), FF_SCCACHE, FF_SCCACHE_PORT (the daemon's unique port for this
 # runner's sccache server; else a hash of the runner's name), from the environment or, for those it does not
 # have, from `<dirname RUNNER_TEMP>/.ff-compile-cache.env` (machine-config.sh). From the start step, for stop: FF_RUST_CACHE_ON,
 # FF_RUST_CACHE_UPLOAD, FF_RUST_CACHE_SERVER, FF_RUST_CACHE_COPY_TO, FF_RUST_CACHE_GB, FF_RUST_CACHE_SCC (the sccache it
