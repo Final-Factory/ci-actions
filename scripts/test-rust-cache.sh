@@ -327,7 +327,7 @@ entry "$K2" "$tmp/c"; printf 'OLD' > "$tmp/c/${K2:0:1}/${K2:1:1}/$K2"   # the ma
 mkdir -p "$PRIV/a/b"; echo x > "$PRIV/a/b/short"; echo x > "$PRIV/a/b/$(key zzz 9)"; mkdir -p "$PRIV/q/r"; cp "$PRIV/${K1:0:1}/${K1:1:1}/$K1" "$PRIV/q/r/$K1"
 check "exits 0" "$(stoprun "${OIDCENV[@]}")" 0
 check "the stats are printed, the server stopped" "$(grep -c -E 'Cache hits|Cache misses|errors' "$tmp/log") $(count '^--stop-server' "$tmp/scc.log")" "3 1"
-check "and how many entries the job's folder gained, counting only sccache's layout (w8290)" "$(count "holds 3 entries, 3 more than when this job started" "$tmp/log") $(ls "$tmp"/rt/sccache-entries.start 2>/dev/null | wc -l | tr -d ' ')" "1 0"
+check "and how many entries the job's folder gained, counting only sccache's layout (w8290)" "$(count "holds 3 entries, 3 more than when this job started" "$tmp/log") $(find "$tmp/rt" -name sccache-entries.start 2>/dev/null | wc -l | tr -d ' ')" "1 0"
 check "three entries uploaded, each under <prefix>/<k0>/<k1>/<k2>/<key>" "$(sort "$tmp/put.log" | sed "s|$S/cache/Final-Factory_ffu/||" | cut -d' ' -f1 | tr '\n' ' ')" \
   "9/f/8/$K3 a/b/c/$K1 d/0/e/$K2 "
 check "each with its own bytes" "$(cut -d' ' -f2 "$tmp/put.log" | sort -u | tr '\n' ' ')" "$((7 + 64)) "
