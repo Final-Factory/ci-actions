@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # test-rust-cache.sh -- rust-cache.sh against a fake sccache and a fake curl. Offline.
 set -uo pipefail
+# Git Bash's `ln -s` copies by default, which plants no link and tests nothing (ci-actions#8's first Windows run): make it a
+# real Windows link, or fail, so the link tests below test the guards there too (GitHub's Windows runners may make them).
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) export MSYS="${MSYS:+$MSYS }winsymlinks:nativestrict" ;; esac
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d); lpid=; trap '[ -z "$lpid" ] || kill "$lpid" 2>/dev/null; killbrk; rm -rf "$tmp"' EXIT
 pass=0 fail=0
 check() { if [ "$2" = "$3" ]; then pass=$((pass + 1)); echo "  ok   $1"; else fail=$((fail + 1)); echo "  FAIL $1: got [$2], want [$3]"; fi; }
+# the link tests need a real link: say so once, as a check, where `ln -s` makes none
+mkdir -p "$tmp/lnk-t"; ln -s "$tmp/lnk-t" "$tmp/lnk-l" 2>/dev/null; if [ -L "$tmp/lnk-l" ]; then lnk=yes; else lnk=no; fi; rm -f "$tmp/lnk-l"; rmdir "$tmp/lnk-t"
+check "ln -s makes a real link here (the link tests rest on it)" "$lnk" yes
 
 mkdir -p "$tmp/bin" "$tmp/binc"
 # The fake sccache logs its arguments and keeps one bit of state, whether a server is up (scc.up). --start-server
