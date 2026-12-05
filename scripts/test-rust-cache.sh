@@ -166,7 +166,7 @@ run() {   # env assignments... ; prints the script's exit status
              FF_RUST_CACHE_GB FF_RUST_CACHE_SCC RUST_CACHE_BREAKER_SECS RUST_CACHE_PROC RUST_CACHE_CYGPATH RUST_CACHE_TEST_UNAME HEALTH HEALTH_SLOW CHECK OIDC TOKEN HEAD_HAS HEAD_EXIT PUT_FAIL \
              PUT_RC PUT_SLOW SCC_START_FAIL SCC_STATS_FAIL SCC_DIES SCC_HANG SCC_NO_WINPID SCC_WHO; do unset "$v"; done
     env PATH="$tmp/bin:/usr/bin:/bin" TMPD="$tmp" GITHUB_ENV="$tmp/genv" FF_COMPILE_CACHE_FENCE="$tmp/fakefence.py" \
-        GITHUB_REPOSITORY=Final-Factory/ffu GITHUB_WORKSPACE=/w/ffu RUNNER_TEMP="$tmp/rt" RUNNER_NAME=r1 \
+        GITHUB_REPOSITORY=Final-Factory/ffu GITHUB_WORKSPACE=/w/ffu RUNNER_TEMP="$tmp/rt" TMPDIR="$tmp/rt" RUNNER_NAME=r1 \
         HOME=/home/t RUNNER_OS=Linux GITHUB_EVENT_NAME=pull_request GITHUB_REF=refs/pull/7/merge RUST_CACHE_BREAKER_SECS=600 \
         VERB=start "$@" "$here/rust-cache.sh" > "$tmp/log" 2>&1
   )
@@ -241,6 +241,18 @@ check "one curl, the probe, 1 s to connect, 2 s in all, no retry" "$(cat "$tmp/c
 check "local only: no multi-level settings (a one-entry chain is the plain setting)" "$(count MULTILEVEL "$tmp/genv")" 0
 check "the local folder exists" "$([ -d "$tmp/c" ] && echo yes)" yes
 check "the summary: no shared cache" "$(grep '^rust-cache: sccache is on' "$tmp/log")" "rust-cache: sccache is on: local $tmp/c (READ_WRITE)$fsum, shared none"
+if [ "$fenced" = 1 ]; then
+  # review w8297 round 5 S3: the server's fence grants the job's own folders; one that is /, the home folder or holds the
+  # machine's folder would grant far more, so such a job does not use the machine's folder
+  mkdir -p "$tmp/h"
+  for w in "TMPDIR=/" "TMPDIR=$tmp" "HOME=$tmp/h TMPDIR=$tmp/h"; do
+    killbrk; mkdir -p "$tmp/c"
+    # shellcheck disable=SC2086  # $w is the assignments, split on purpose
+    run FF_COMPILE_CACHE_DIR="$tmp/c" $w >/dev/null
+    check "a job with $w does not use the machine's folder" "$(grep -c "is / or the home folder or holds it" "$tmp/log") $([ "$(senv SCCACHE_DIR)" = "$tmp/c" ] && echo machine || echo own)" "1 own"
+  done
+  killbrk
+fi
 check "a pull request writes the machine's folder (w8290)" "$(genv SCCACHE_LOCAL_RW_MODE)" READ_WRITE
 check "no remote settings" "$(count WEBDAV "$tmp/genv")" 0
 check "the server is started and its wrapper set" "$(genv RUSTC_WRAPPER)" "$tmp/bin/sccache"

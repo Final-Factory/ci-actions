@@ -89,7 +89,7 @@
 #   connect) or 28 (timed out), after 3 failures in a row, and at the latest at UPLOAD_SECONDS (120). If the
 #   breaker tripped, nothing is uploaded. Then, on a write job with a machine folder (FF_RUST_CACHE_COPY_TO),
 #   the private folder's entries are copied there (each to <k0>/<k1>/.sccachetmp-<key>-<pid> first, a name
-#   sccache never reads as an entry, then hard-linked to its key), and the machine folder is trimmed to local-gb
+#   sccache never reads as an entry, then renamed to its key), and the machine folder is trimmed to local-gb
 #   (FF_RUST_CACHE_GB): the oldest files by mtime go first, and stray temp files over an hour old. All of it is
 #   bounded by RUST_CACHE_COPY_SECS (120). Neither step ever fails the job.
 #
@@ -345,7 +345,7 @@ into_sub() {
 # copy_files SRC DST COUNTFILE GB: copy the cache entries of SRC (the job's private folder) into DST (the machine's
 # folder) where DST has none yet. Each is written from inside its <k0>/<k1> folder (into_sub) to a fresh
 # .sccachetmp-<key>-<pid>-<random> name (random, and opened with noclobber, which refuses a regular file or a link to one there: review w8290 D3), a
-# name sccache never reads as an entry, and hard-linked to the key when whole: a copy that is killed leaves no half
+# name sccache never reads as an entry, and renamed to the key when whole: a copy that is killed leaves no half
 # entry under a key. Then DST is held to GB gigabytes (trim_files). "copied existed failed evicted" is kept in
 # COUNTFILE as it goes, as the run is under a time limit.
 copy_files() {
@@ -367,7 +367,9 @@ copy_files() {
       # between the check above and here, never follows it (review w8290 had plain mv follow a link to a folder: -T and
       # -h take the name as it is). Not a hard link, as before: the start step's sweep removes every file with two names,
       # and took a copy's in flight (review w8297 round 5 S1, measured: 94 entries of 3000 lost, 20% of sweeps failed).
-      if (set -C; cat -- "$f" > "$t") 2>/dev/null && { mv -fT -- "$t" "$ekey" 2>/dev/null || mv -fh -- "$t" "$ekey" 2>/dev/null; }; then
+      # counted only when the temp name is gone (uutils mv prints its help for -h and exits 0: review w8297 round 6)
+      if (set -C; cat -- "$f" > "$t") 2>/dev/null && { mv -fT -- "$t" "$ekey" 2>/dev/null || mv -fh -- "$t" "$ekey" 2>/dev/null; } \
+        && [ ! -e "$t" ] && [ ! -L "$t" ]; then
         n=$((n + 1))
       else
         fl=$((fl + 1))
@@ -426,8 +428,8 @@ trim_files() {
 # sweep_files DIR CF: run inside the narrow fence (the folder and a fresh folder of the fence's own, fence_dir) before
 # each start of the server:
 # removes every file in the folder with a second name (a hard link: one to a file outside, made before the workers'
-# fences refused them, w8297, would have the server write that file; sccache makes none, and the copy's own lives for a
-# moment under its temp name, so one lost there is one entry less), and everything that is neither a file nor a folder
+# fences refused them, w8297, would have the server write that file; sccache makes none, and the copy makes none since
+# review w8297 round 5 S1), and everything that is neither a file nor a folder
 # (a symbolic link, which then leads nowhere; a FIFO at CACHEDIR.TAG, which would hang the server's first read). find
 # -delete removes each by its name in the folder find holds open (review w8297 N1: `-exec rm {} +` resolved the path
 # again, so a folder swapped for a link meanwhile led the rm to files the fence granted). Then it
@@ -455,7 +457,7 @@ put_tag() {
   local t
   if [ -f "$1/CACHEDIR.TAG" ] && [ ! -L "$1/CACHEDIR.TAG" ] && printf '%s\n' "$sctag" | cmp -s - "$1/CACHEDIR.TAG"; then return 0; fi
   t=$(mktemp "$1/.ff-tag.XXXXXX" 2>/dev/null) || return 0
-  if printf '%s\n' "$sctag" > "$t" && { mv -fT -- "$t" "$1/CACHEDIR.TAG" 2>/dev/null || mv -fh -- "$t" "$1/CACHEDIR.TAG" 2>/dev/null; }; then return 0; fi
+  if printf '%s\n' "$sctag" > "$t" && { mv -fT -- "$t" "$1/CACHEDIR.TAG" 2>/dev/null || mv -fh -- "$t" "$1/CACHEDIR.TAG" 2>/dev/null; } && [ ! -e "$t" ]; then return 0; fi
   rm -f -- "$t"
 }
 # CACHEDIR_TAG_CONTENTS of sccache 0.20.1 (src/lru_disk_cache/mod.rs), less its last newline.
@@ -484,9 +486,10 @@ esac
 # resolves to, which is then outside the profile's). Linux: FF Factory's ff-landlock.py (FF_COMPILE_CACHE_FENCE, from
 # the machine config: the daemon's own copy, which workers cannot write), run by python3 -I; macOS: sandbox-exec.
 # If the fence cannot be built or does not hold, the machine's folder is not used (fail closed): the job builds with
-# its own folder or none. Windows needs none: a sandboxed (Low integrity) worker cannot make a junction or a hard link
-# to a folder or file it cannot write, nor a symbolic link at all (measured on LothDesktop and on GitHub's Windows
-# runner, w8297). A system this script does not know gets no fence, so no machine folder.
+# its own folder or none. Windows has none: a sandboxed (Low integrity) worker cannot make a junction or a hard link
+# to a folder or file it cannot write, nor a symbolic link at all, but it can move in one a Medium process made in its
+# own folder (all measured on GitHub's Windows runner, w8297), a route inside the runner port's, which a Low worker
+# reaches and lothsahn accepted (w8219); a Windows runner fence is follow-up w8365. A system this script does not know gets no fence, so no machine folder.
 fence_os=unknown
 case "${RUST_CACHE_TEST_UNAME:-$(uname -s 2>/dev/null)}" in Linux) fence_os=landlock ;; Darwin) fence_os=seatbelt ;; MINGW*|MSYS*|CYGWIN*) fence_os=none ;; esac
 fence=() fence_why='' fence_rps=()

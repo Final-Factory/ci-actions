@@ -46,7 +46,7 @@ for i in 2 3 4 5 6; do echo "pub fn f() -> u32 { k$((i - 1))::f() + 1 }" > "$T/s
 # jenv N EVENT REF [BREAKER_SECS]: the runner's environment for job N (a push to main gets what it needs to upload).
 # In a subshell.
 jenv() {
-  export RUNNER_TEMP=$T/rt-$1 GITHUB_ENV=$T/genv-$1 GITHUB_WORKSPACE=$T/ws GITHUB_EVENT_NAME=$2 GITHUB_REF=$3 \
+  export RUNNER_TEMP=$T/rt-$1 TMPDIR=$T/rt-$1 GITHUB_ENV=$T/genv-$1 GITHUB_WORKSPACE=$T/ws GITHUB_EVENT_NAME=$2 GITHUB_REF=$3 \
          GITHUB_REPOSITORY=Final-Factory/test RUNNER_OS=Test RUNNER_NAME=real-test FF_SCCACHE=$sccache FF_SCCACHE_PORT=$sport \
          SERVER=$srv FF_COMPILE_CACHE_DIR=$T/mach LOCAL_GB=1 \
          ACTIONS_ID_TOKEN_REQUEST_URL="$srv/oidc?api=1" ACTIONS_ID_TOKEN_REQUEST_TOKEN=reqtok.A-1 RUST_CACHE_BREAKER_SECS=${4:-5}

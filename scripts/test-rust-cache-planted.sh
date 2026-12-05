@@ -99,7 +99,7 @@ check "nothing was written where they lead" "$(vfiles)" 0
 check "  nor anything else changed there" "$(vstate)" "$before"
 ( pushjob 3 3 ) > "$T/leg3.out" 2>&1
 check "a push job's stop copies into the same folder: nothing written where they lead" "$(vfiles) $(grep -c 'BUILD FAILED' "$T/leg3.out")" "0 0"
-check "  its copy ran and said so" "$(grep -c "^rust-cache: copy" "$T/leg3.out")" 1
+check "  its copy ran and copied" "$(grep -cE "^rust-cache: copy.* copied [1-9]" "$T/leg3.out")" 1
 
 echo "a racing swap of the entry folders, during the builds and the stop step's copy"
 victims; before=$(vstate); fresh_mach
