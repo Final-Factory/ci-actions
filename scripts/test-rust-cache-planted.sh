@@ -154,6 +154,33 @@ check "the builds went through" "$(cat "$T"/leg8*.out "$T"/leg9*.out "$T"/leg10*
 check "nothing was written where the link leads" "$(vfiles)" 0
 check "  nor anything else changed there" "$(vstate)" "$before"
 
+echo "the machine's folder swapped, racing, for a link into the job's own temp folder (review w8297 N1, N2)"
+# The sweep (at start) removes links and hard-linked files: swapped to a folder in the job's temp folder, it must reach
+# none of it (its fence grants the folder and one of its own, not the job's temp folder). The bait there: a hard-linked
+# pair and a symbolic link; `$T/cur` leads to the bait of the job that runs. (A pull request's server may write the job's
+# own folders, its tag among them: that is no check here. docs: the server's fence.)
+bait() { mkdir -p "$1"; echo keep > "$1/h1"; ln -f "$1/h1" "$1/h2"; ln -sfn /nonexistent "$1/sl"; }
+# shellcheck disable=SC2012  # the names are fixed
+bstate() { (cd "$1" && ls -l h1 h2 sl 2>&1 | awk '{ print $1, $2, $NF }'; cat h1 2>&1); }
+fresh_mach; rm -f "$T/race.stop"; bok=0 bn=0
+for j in 11 12 13 14; do bait "$T/rt-$j/bait"; done
+ln -sfn "$T/rt-11/bait" "$T/cur"; bbefore=$(bstate "$T/rt-11/bait")
+(
+  while [ ! -e "$T/race.stop" ]; do
+    mv "$T/mach" "$T/mach.real" 2>/dev/null && ln -s "$T/cur" "$T/mach" 2>/dev/null
+    rm -f "$T/mach" 2>/dev/null; mv "$T/mach.real" "$T/mach" 2>/dev/null
+  done
+) & rpid=$!
+for j in 11 12 13 14; do
+  ln -sfn "$T/rt-$j/bait" "$T/cur"
+  ( prjob "$j" 1 ) > "$T/leg$j.out" 2>&1
+done
+touch "$T/race.stop"; wait "$rpid" 2>/dev/null; rpid=
+for j in 11 12 13 14; do bn=$((bn + 1)); [ "$(bstate "$T/rt-$j/bait")" = "$bbefore" ] && bok=$((bok + 1)); done
+check "the builds went through" "$(cat "$T"/leg1[1-4].out | grep -c 'BUILD FAILED')" 0
+check "the bait in each job's temp folder is as it was (its link, its hard-linked pair)" "$bok" "$bn"
+[ "$bok" = "$bn" ] || for j in 11 12 13 14; do echo "    rt-$j:"; bstate "$T/rt-$j/bait" | sed 's/^/      /'; done
+
 echo "control: the same plants with sccache started as before w8297 (no fence), so the test can fail"
 victims; fresh_mach; ln -s "$V/tag" "$T/mach/CACHEDIR.TAG"; plant_dirs
 mkdir -p "$T/ws/o"

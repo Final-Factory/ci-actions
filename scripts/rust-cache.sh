@@ -422,11 +422,14 @@ trim_files() {
   cd / || return 0
 }
 
-# sweep_files DIR CF: run inside the stop fence (the folder and the job's temp folder) before each start of the server:
+# sweep_files DIR CF: run inside the narrow fence (the folder and a fresh folder of the fence's own, fence_dir) before
+# each start of the server:
 # removes every file in the folder with a second name (a hard link: one to a file outside, made before the workers'
 # fences refused them, w8297, would have the server write that file; sccache makes none, and the copy's own lives for a
 # moment under its temp name, so one lost there is one entry less), and everything that is neither a file nor a folder
-# (a symbolic link, which then leads nowhere; a FIFO at CACHEDIR.TAG, which would hang the server's first read). Then it
+# (a symbolic link, which then leads nowhere; a FIFO at CACHEDIR.TAG, which would hang the server's first read). find
+# -delete removes each by its name in the folder find holds open (review w8297 N1: `-exec rm {} +` resolved the path
+# again, so a folder swapped for a link meanwhile led the rm to files the fence granted). Then it
 # writes CACHEDIR.TAG as sccache 0.20.1 would, so the server, which rewrites it lazily (File::create, at its first
 # lookup) only when its bytes differ, finds it as it wants it and does not write it. The count in CF.
 # shellcheck disable=SC2329  # called through in_fence
@@ -434,12 +437,22 @@ sweep_files() {
   local n m
   real_dir "$1" || return 0
   cd -P -- "$rdir" 2>/dev/null || return 0
-  n=$(find . -xdev -type f -links +1 -print -exec rm -f {} + 2>/dev/null | wc -l | tr -d ' ')
-  m=$(find . -xdev ! -type f ! -type d -print -exec rm -f {} + 2>/dev/null | wc -l | tr -d ' ')
-  if [ ! -f CACHEDIR.TAG ] || [ -L CACHEDIR.TAG ] || ! printf '%s\n' "$sctag" | cmp -s - CACHEDIR.TAG; then
-    rm -f CACHEDIR.TAG && printf '%s\n' "$sctag" > CACHEDIR.TAG
-  fi
+  n=$(find . -xdev -type f -links +1 -print -delete 2>/dev/null | wc -l | tr -d ' ')
+  m=$(find . -xdev ! -type f ! -type d -print -delete 2>/dev/null | wc -l | tr -d ' ')
+  put_tag .
+  [ ! -d preprocessor ] || [ -L preprocessor ] || put_tag preprocessor
   printf '%s\n' "$(( ${n:-0} + ${m:-0} ))" > "$2"
+}
+# put_tag DIR: DIR/CACHEDIR.TAG as sccache writes it (its disk cache's and its preprocessor cache's), unless it is so
+# already: written to a new temp file beside it (mktemp: O_EXCL, never through a link), then renamed over the old name,
+# which replaces a link there instead of following it (mv -T, GNU; -h, BSD: never into a folder a link leads to). Review
+# w8297 N2: a link planted between a remove and a write would have taken the write.
+put_tag() {
+  local t
+  if [ -f "$1/CACHEDIR.TAG" ] && [ ! -L "$1/CACHEDIR.TAG" ] && printf '%s\n' "$sctag" | cmp -s - "$1/CACHEDIR.TAG"; then return 0; fi
+  t=$(mktemp "$1/.ff-tag.XXXXXX" 2>/dev/null) || return 0
+  if printf '%s\n' "$sctag" > "$t" && { mv -fT -- "$t" "$1/CACHEDIR.TAG" 2>/dev/null || mv -fh -- "$t" "$1/CACHEDIR.TAG" 2>/dev/null; }; then return 0; fi
+  rm -f -- "$t"
 }
 # CACHEDIR_TAG_CONTENTS of sccache 0.20.1 (src/lru_disk_cache/mod.rs), less its last newline.
 sctag=$(printf 'Signature: 8a477f597d28d172789f06886806bc55\n#\n# This file is a cache directory tag created by sccache.\n# For information about cache directory tags, see:\n#\thttps://bford.info/cachedir/')
@@ -569,16 +582,25 @@ in_fence() {
     run_limited "$secs" env VERB="$v" "${fence[@]}" bash "$self" "$@" >/dev/null
   fi
 }
-# stop_fence DST: the fence for the stop step's copy and trim of DST (it and the job's temp folder), or a warning and a
-# failure when it cannot be built or does not hold.
+# fence_dir: a new empty folder in the job's temp folder, in $fwd, the only one besides the machine's that the narrow
+# fence (the sweep, the copy, the trim) may write: their count and list files go there. Review w8297 N1: a fence that
+# granted all of the job's temp folder let a link swapped in for the machine's folder lead a delete there.
+fwd=
+fence_dir() {
+  fwd=$(mktemp -d "$tmpd/ff-fence.XXXXXX" 2>/dev/null) && [ -d "$fwd" ] && [ ! -L "$fwd" ] || { fence_why="no folder of its own could be made in $tmpd"; fwd=; return 1; }
+}
+# stop_fence DST: the fence for the stop step's copy and trim of DST (it and a new folder of its own, fence_dir), or a
+# warning and a failure when it cannot be built or does not hold. DST is the physical path the start step checked and
+# handed on; one that resolves to anything else now (the folder, or one that holds it, swapped for a link) is refused
+# (review w8297 S6).
 fdst=
 stop_fence() {
   fdst=$1
   if [ "$fence_os" != none ]; then
-    phys_dir "$1" || { warn "the machine's cache folder $1 is left as it is: it is a link or gone (w8297)"; return 1; }
+    phys_dir "$1" && [ "$pdir" = "$1" ] || { warn "the machine's cache folder $1 is left as it is: it is a link, under one, or gone (w8297)"; return 1; }
     fdst=$pdir
   fi
-  if ! fence_build "$fdst" "$tmpd" || ! fence_holds "$tmpd" "$(dirname -- "$fdst")"; then
+  if ! fence_dir || ! fence_build "$fdst" "$fwd" || ! fence_holds "$fwd" "$(dirname -- "$fdst")"; then
     warn "the machine's cache folder $1 is left as it is: its write fence ${fence_why:-failed} (w8297)"
     return 1
   fi
@@ -597,7 +619,7 @@ copy_main() {
   local src=${SCCACHE_DIR:-} dst=${FF_RUST_CACHE_COPY_TO:-} cf n ex fl ev rc
   [ -d "$src" ] && [ -d "$dst" ] || { say "nothing copied to the machine's cache folder: it or the job's own folder is gone"; return 0; }
   stop_fence "$dst" || return 0
-  cf=$tmpd/sccache-copy-$$.count
+  cf=${fwd:-$tmpd}/sccache-copy-$$.count
   printf '0 0 0 0\n' > "$cf"
   SECONDS=0
   in_fence "$copysecs" _copy "$src" "$fdst" "$cf" "${FF_RUST_CACHE_GB:-}" 2>/dev/null
@@ -616,7 +638,7 @@ trim_main() {
   local dst=${FF_RUST_CACHE_TRIM:-} cf ev rc
   [ -d "$dst" ] || return 0
   stop_fence "$dst" || return 0
-  cf=$tmpd/sccache-trim-$$.count
+  cf=${fwd:-$tmpd}/sccache-trim-$$.count
   printf '0 0 0 0\n' > "$cf"
   SECONDS=0
   in_fence "$copysecs" _trim "$fdst" "$cf" "${FF_RUST_CACHE_GB:-}" 2>/dev/null
@@ -672,15 +694,15 @@ brk_pid=$tmpd/sccache-breaker.pid brk_mark=$tmpd/sccache-breaker.tripped
 # machine's. Empty: the server takes the job's settings as they are.
 # Its TMPDIR is one the fence grants: sccache --start-server waits on a socket in a temp folder (/tmp when TMPDIR is
 # unset, as on the runners; w8297 CI saw the fenced server "did not start" under Landlock with it unset).
-srv_dir='' srv_cap='' srvfence=() sweepfence=()
+srv_dir='' srv_cap='' srvfence=() sweepfence=() sweepfwd=
 # sweep_mach DIR: sweep_files on the machine's folder DIR in the narrow fence (before the server starts, and before
 # breaker_trip starts it again: a link moved in since is gone before it runs).
 sweep_mach() {
   local n=0
   fence=(${sweepfence[@]+"${sweepfence[@]}"})
-  printf '0\n' > "$tmpd/sccache-sweep.count"
-  in_fence "$callsecs" _sweep "$1" "$tmpd/sccache-sweep.count" 2>/dev/null
-  read -r n < "$tmpd/sccache-sweep.count" 2>/dev/null; rm -f "$tmpd/sccache-sweep.count"
+  printf '0\n' > "$sweepfwd/sweep.count"
+  in_fence "$callsecs" _sweep "$1" "$sweepfwd/sweep.count" 2>/dev/null
+  read -r n < "$sweepfwd/sweep.count" 2>/dev/null; rm -f "$sweepfwd/sweep.count"
   [ "${n:-0}" = 0 ] || warn "removed $n link(s) (a hard link, a symbolic link) or other non-file(s) from the machine's compile cache folder (w8297)"
 }
 # shellcheck disable=SC2329  # called by start and breaker_trip
@@ -855,6 +877,19 @@ if [ "$remote" = 1 ] && [ "$write" = 1 ]; then
   fi
 fi
 
+# mkdir_in DIR: makes DIR when it is missing. With a fence (Linux, macOS), from inside the folder that holds it, entered
+# by the physical path it had a moment before, and only when that is still its physical path: a link swapped in for it
+# (or for a folder above it) meanwhile leads this mkdir nowhere (review w8297 S6). The folders above it it makes as
+# mkdir -p does, which no fenced worker can write.
+mkdir_in() {
+  local d b pp
+  [ ! -d "$1" ] || [ -L "$1" ] || return 0
+  [ "$fence_os" != none ] || { mkdir -p "$1" 2>/dev/null; return; }
+  d=$(dirname -- "$1") b=$(basename -- "$1")
+  mkdir -p "$d" 2>/dev/null && [ ! -L "$d" ] || return 1
+  pp=$(cd -P -- "$d" 2>/dev/null && pwd -P) || return 1
+  ( cd -P -- "$pp" 2>/dev/null && [ "$(pwd -P)" = "$pp" ] && { mkdir -- "$b" 2>/dev/null || [ -d "$b" ]; } )
+}
 # The local cache. `mach` is the machine's folder, which every job but a main push reads and writes directly
 # (w8290). A main push reads a fresh folder of its own instead, copied into `mach` at stop (see the header):
 # nothing a pull request wrote there can reach the shared cache.
@@ -867,7 +902,7 @@ if [ -n "$mach" ] && [ -L "$mach" ]; then
 elif [ -n "$mach" ] && [ "$fence_os" != none ] && [ -L "$(dirname -- "$mach")" ]; then
   # review w8297 S6: the mkdir below runs outside any fence
   warn "the folder that holds the local compile cache folder '$mach' is a link; not using it"; mach=
-elif [ -n "$mach" ] && ! mkdir -p "$mach" 2>/dev/null; then
+elif [ -n "$mach" ] && ! mkdir_in "$mach"; then
   warn "cannot create the local compile cache folder '$mach'; not using it"; mach=
 fi
 # w8297: on Linux and macOS whatever writes the machine's folder runs in a write fence (see "the fence" above). Its server
@@ -886,11 +921,11 @@ if [ -n "$mach" ] && [ "$fence_os" != none ]; then
   fi
   tdir=${CARGO_TARGET_DIR:-}; case "$tdir" in /*) ;; *) tdir= ;; esac
   mup=$(dirname -- "$mach")
-  if fence_build "$mach" "$tmpd" && fence_holds "$tmpd" "$mup" && sweepfence=("${fence[@]}") \
+  if fence_dir && sweepfwd=$fwd && fence_build "$mach" "$fwd" && fence_holds "$fwd" "$mup" && sweepfence=("${fence[@]}") \
     && fence_build "$mach" "$tmpd" "${TMPDIR:-}" "${GITHUB_WORKSPACE:-}" "$tdir" "$dtemp" "$dcache" && fence_holds "$tmpd" "$mup"; then
     srvfence=("${fence[@]}")
     # The server may not write the tag (the sweep wrote it as it wants it): on macOS, where a rule can name one file.
-    [ "$fence_os" != seatbelt ] || srvfence[2]="${srvfence[2]}(deny file-write* (literal \"$mach/CACHEDIR.TAG\"))"
+    [ "$fence_os" != seatbelt ] || srvfence[2]="${srvfence[2]}(deny file-write* (literal \"$mach/CACHEDIR.TAG\") (literal \"$mach/preprocessor/CACHEDIR.TAG\"))"
     sweep_mach "$mach"
   else
     warn "not using the machine's compile cache folder '$mach': its write fence ${fence_why:-failed} (w8297)"; mach=
