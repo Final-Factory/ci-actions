@@ -125,7 +125,7 @@ jobs:
             target: aarch64-apple-darwin
             sha256: d2658c9a24bab25a24fdc1917cb5b614b7c20a4ce8f363e5303d37b7e699d5ec
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       SCCACHE_VERSION: 0.20.1
       TARGET: ${{ matrix.target }}
@@ -143,5 +143,22 @@ jobs:
           tar -xzf "$d/$f.tar.gz" -C "$d"
           test -x "$d/$f/sccache"
           echo "SCCACHE_BIN=$d/$f/sccache" >> "$GITHUB_ENV"
+      # w8297: on Linux the server on the machine's folder runs in FF Factory's Landlock fence, which an FF Factory machine
+      # names in its config file (FF_COMPILE_CACHE_FENCE). Here: the script at a pinned commit, checked against its sha256.
+      - name: FF Factory's Landlock fence (Linux)
+        if: runner.os == 'Linux'
+        env:
+          FF_COMMIT: 9bdcbf7b03c041427ff7f598f677a8da430155bd
+          FENCE_SHA256: e7b7e710111424b063cdcc9607be6b3381ef97a4fba8d16438aeabfc0250b2df
+        run: |
+          f="$RUNNER_TEMP/ff-fence/ff-landlock.py"
+          mkdir -p "$(dirname "$f")"
+          curl -fsSL --retry 3 -o "$f" "https://raw.githubusercontent.com/Final-Factory/ff-factory/$FF_COMMIT/machine/ff-landlock.py"
+          echo "$FENCE_SHA256  $f" | sha256sum -c
+          echo "Landlock ABI: $(python3 -I "$f" --abi)"
+          echo "FF_COMPILE_CACHE_FENCE=$f" >> "$GITHUB_ENV"
       - name: a push to main, pull requests, and a stalled server, against a fake WebDAV server
         run: scripts/test-rust-cache-real.sh "$SCCACHE_BIN"
+      - name: links planted in the machine's folder lead nowhere else (w8297)
+        if: always()
+        run: scripts/test-rust-cache-planted.sh "$SCCACHE_BIN"

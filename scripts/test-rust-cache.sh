@@ -128,6 +128,26 @@ FAKE
 cp "$tmp/bin/curl" "$tmp/binc/curl"
 chmod +x "$tmp/bin/sccache" "$tmp/bin/curl" "$tmp/binc/curl"
 
+# w8297: on Linux and macOS the server on the machine's folder, and the stop step's copy and trim, run in a write fence. On
+# Linux it is FF Factory's ff-landlock.py, run by python3 -I: this stand-in logs its arguments (fence.log) and runs the
+# command after `--` as it is (test-rust-cache-planted.sh runs the real one). macOS: the real sandbox-exec. On such a host a
+# job on the machine's folder names a folder of its own in its settings (mjob) with its own cap (mcap), while the server
+# is started on the machine's folder (senv). Windows: no fence.
+cat > "$tmp/fakefence.py" <<'FAKE'
+import os, sys
+a = sys.argv[1:]
+i = a.index('--')
+with open(os.path.join(os.environ['TMPD'], 'fence.log'), 'a') as f:
+    f.write(' '.join(a[:i]) + '
+')
+os.execvp(a[i + 1], a[i + 1:])
+FAKE
+fenced=0; case "$(uname -s)" in Linux|Darwin) fenced=1 ;; esac
+[ -z "${RUST_CACHE_TEST_FENCED:-}" ] || fenced=$RUST_CACHE_TEST_FENCED
+mjob() { if [ "$fenced" = 1 ]; then echo "$tmp/rt/sccache-own-cache"; else echo "$1"; fi; }
+mcap() { if [ "$fenced" = 1 ]; then echo "${1}G"; else echo 1000000G; fi; }
+fsum=; [ "$fenced" = 1 ] && fsum=", its server in a write fence (w8297)"
+
 run() {   # env assignments... ; prints the script's exit status
   : > "$tmp/log"; rm -rf "$tmp/scc.log" "$tmp/curl.log" "$tmp/curl.stdin" "$tmp/put.log" "$tmp/taskkill.log"
   if [ -z "${keep:-}" ]; then   # keep=1: a later step of the same job: its GITHUB_ENV, temp folder and server stay
@@ -142,7 +162,7 @@ run() {   # env assignments... ; prints the script's exit status
              FF_RUST_CACHE_COPY_TO UPLOAD_SECONDS RUST_CACHE_START_SECS RUST_CACHE_CALL_SECS RUST_CACHE_COPY_SECS \
              FF_RUST_CACHE_GB FF_RUST_CACHE_SCC RUST_CACHE_BREAKER_SECS RUST_CACHE_PROC RUST_CACHE_CYGPATH HEALTH HEALTH_SLOW CHECK OIDC TOKEN HEAD_HAS HEAD_EXIT PUT_FAIL \
              PUT_RC PUT_SLOW SCC_START_FAIL SCC_STATS_FAIL SCC_DIES SCC_HANG SCC_NO_WINPID SCC_WHO; do unset "$v"; done
-    env PATH="$tmp/bin:/usr/bin:/bin" TMPD="$tmp" GITHUB_ENV="$tmp/genv" \
+    env PATH="$tmp/bin:/usr/bin:/bin" TMPD="$tmp" GITHUB_ENV="$tmp/genv" FF_COMPILE_CACHE_FENCE="$tmp/fakefence.py" \
         GITHUB_REPOSITORY=Final-Factory/ffu GITHUB_WORKSPACE=/w/ffu RUNNER_TEMP="$tmp/rt" RUNNER_NAME=r1 \
         HOME=/home/t RUNNER_OS=Linux GITHUB_EVENT_NAME=pull_request GITHUB_REF=refs/pull/7/merge RUST_CACHE_BREAKER_SECS=600 \
         VERB=start "$@" "$here/rust-cache.sh" > "$tmp/log" 2>&1
@@ -194,7 +214,7 @@ check "a network address on a mirror runner: the address picks the route (lan), 
 run SERVER=http://127.0.0.1.evil.com FF_COMPILE_CACHE_DIR="$tmp/c" HEALTH=1 >/dev/null
 check "a look-alike (127.0.0.1.evil.com) is a network address: probed, not local" "$(head -n 1 "$tmp/curl.log")" "-fs --connect-timeout 1 --max-time 2 http://127.0.0.1.evil.com/v1/health"
 run 'SERVER=http://127.0.0.1@evil' FF_COMPILE_CACHE_DIR="$tmp/c" HEALTH=1 >/dev/null
-check "http://127.0.0.1@evil is refused: no probe, local disk only" "$(exists "$tmp/curl.log") $(genv SCCACHE_DIR)" "no $tmp/c"
+check "http://127.0.0.1@evil is refused: no probe, local disk only" "$(exists "$tmp/curl.log") $(genv SCCACHE_DIR)" "no $(mjob "$tmp/c")"
 
 echo "no sccache"
 check "exits 0" "$(run PATH="$tmp/binc:/usr/bin:/bin" FF_COMPILE_CACHE_DIR="$tmp/c")" 0
@@ -217,12 +237,12 @@ check "one curl, the probe, 1 s to connect, 2 s in all, no retry" "$(cat "$tmp/c
   "-fs --connect-timeout 1 --max-time 2 $S/v1/health"
 check "local only: no multi-level settings (a one-entry chain is the plain setting)" "$(count MULTILEVEL "$tmp/genv")" 0
 check "the local folder exists" "$([ -d "$tmp/c" ] && echo yes)" yes
-check "the summary: no shared cache" "$(grep '^rust-cache: sccache is on' "$tmp/log")" "rust-cache: sccache is on: local $tmp/c (READ_WRITE), shared none"
+check "the summary: no shared cache" "$(grep '^rust-cache: sccache is on' "$tmp/log")" "rust-cache: sccache is on: local $tmp/c (READ_WRITE)$fsum, shared none"
 check "a pull request writes the machine's folder (w8290)" "$(genv SCCACHE_LOCAL_RW_MODE)" READ_WRITE
 check "no remote settings" "$(count WEBDAV "$tmp/genv")" 0
 check "the server is started and its wrapper set" "$(genv RUSTC_WRAPPER)" "$tmp/bin/sccache"
 check "the server was started with the settings" "$(grep -c '^SCCACHE_DIR=' "$tmp/scc.env")" 1
-check "the machine's folder is written, its server never evicts, and stop holds it to the machine's cap (w8290, review D1/D2)" "$(genv SCCACHE_CACHE_SIZE) $(senv SCCACHE_CACHE_SIZE) $(genv FF_RUST_CACHE_TRIM) $(genv FF_RUST_CACHE_GB)" "1000000G 1000000G $tmp/c 10"
+check "the machine's folder is written, its server never evicts, and stop holds it to the machine's cap (w8290, review D1/D2)" "$(genv SCCACHE_CACHE_SIZE) $(senv SCCACHE_CACHE_SIZE) $(genv FF_RUST_CACHE_TRIM) $(genv FF_RUST_CACHE_GB)" "$(mcap 10) 1000000G $tmp/c 10"
 
 HEALTHLINE="-fs --connect-timeout 1 --max-time 2 $S/v1/health"
 CHECKLINE="-s -o /dev/null -w %{http_code} --connect-timeout 1 --max-time 3 $S/cache/Final-Factory_ffu/.sccache_check"
@@ -283,7 +303,7 @@ for c in 200 404; do
 done
 for c in 503 403 000 stall; do
   run SERVER=$S HEALTH=1 CHECK=$c FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null
-  check "$c: carried on without it, said so, local only" "$(count WEBDAV "$tmp/genv") $(count 'does not answer a read' "$tmp/log") $(count MULTILEVEL "$tmp/genv") $(genv SCCACHE_DIR)" "0 1 0 $tmp/c"
+  check "$c: carried on without it, said so, local only" "$(count WEBDAV "$tmp/genv") $(count 'does not answer a read' "$tmp/log") $(count MULTILEVEL "$tmp/genv") $(genv SCCACHE_DIR)" "0 1 0 $(mjob "$tmp/c")"
 done
 check "no local folder either: nothing at all" "$(run SERVER=$S HEALTH=1 CHECK=stall >/dev/null; wc -l < "$tmp/genv" | tr -d ' ') $(exists "$tmp/scc.log")" "0 no"
 run SERVER=$S HEALTH=1 HEALTH_SLOW=1 >/dev/null
@@ -429,8 +449,8 @@ check "  under the limit: nothing more goes" "$(stoprun >/dev/null; grep -c 'evi
 
 echo "a job that did not write never uploads, copies or reads a folder a pull request cannot write"
 run SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" "${OIDCENV[@]}" >/dev/null
-check "a pull request reads and writes the machine's folder (w8290)" "$(genv SCCACHE_DIR) $(genv SCCACHE_LOCAL_RW_MODE) $(count COPY_TO "$tmp/genv") $(count FF_RUST_CACHE_UPLOAD "$tmp/genv")" "$tmp/c READ_WRITE 0 0"
-check "  its server never evicts there; stop trims it to the machine's cap" "$(genv SCCACHE_CACHE_SIZE) $(senv SCCACHE_CACHE_SIZE) $(genv FF_RUST_CACHE_TRIM) $(genv FF_RUST_CACHE_GB)" "1000000G 1000000G $tmp/c 10"
+check "a pull request reads and writes the machine's folder (w8290)" "$(genv SCCACHE_DIR) $(genv SCCACHE_LOCAL_RW_MODE) $(count COPY_TO "$tmp/genv") $(count FF_RUST_CACHE_UPLOAD "$tmp/genv")" "$(mjob "$tmp/c") READ_WRITE 0 0"
+check "  its server never evicts there; stop trims it to the machine's cap" "$(genv SCCACHE_CACHE_SIZE) $(senv SCCACHE_CACHE_SIZE) $(genv FF_RUST_CACHE_TRIM) $(genv FF_RUST_CACHE_GB)" "$(mcap 10) 1000000G $tmp/c 10"
 entry "$(key ad9 8)" "$tmp/c"
 check "a pull request's stop: exits 0" "$(stoprun "${OIDCENV[@]}")" 0
 check "  no OIDC, no HEAD, no PUT: curl never ran; nothing copied" "$(exists "$tmp/curl.log") $(count 'copy to' "$tmp/log")" "no 0"
@@ -471,7 +491,7 @@ apath=; w=; for p in 'V:/ffw/_work/_temp/x.count' 'V:\ffw\_work\_temp\x.count' '
 check "abspath: V:/ and V:\\ paths and /paths stay as they are, a relative one is put under PWD" "$w" "[V:/ffw/_work/_temp/x.count][V:\\ffw\\_work\\_temp\\x.count][/tmp/x][$PWD/rel/x]"
 rm -f "$tmp/c"; rm -rf "$tmp/c2" "$tmp/victim"; mkdir -p "$tmp/c"
 run GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/feature SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" "${OIDCENV[@]}" >/dev/null
-check "a push to another branch writes the machine's folder too" "$(genv SCCACHE_DIR) $(genv SCCACHE_LOCAL_RW_MODE)" "$tmp/c READ_WRITE"
+check "a push to another branch writes the machine's folder too" "$(genv SCCACHE_DIR) $(genv SCCACHE_LOCAL_RW_MODE)" "$(mjob "$tmp/c") READ_WRITE"
 stoprun "${OIDCENV[@]}" >/dev/null
 check "  its stop: curl never ran" "$(exists "$tmp/curl.log")" no
 
@@ -487,7 +507,7 @@ check "a schedule on main: only the probes" "$(count . "$tmp/curl.log")" 2
 run GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/master SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" "${OIDCENV[@]}" >/dev/null
 check "a push to master (a repository whose default branch it is): no token asked for" "$(count . "$tmp/curl.log")" 2
 check "  the remote is read-only" "$(grep -c '^SCCACHE_WEBDAV_RW_MODE=READ_ONLY$' "$tmp/scc.env")" 1
-check "  while the local disk, the machine's folder, is written (w8290)" "$(genv SCCACHE_LOCAL_RW_MODE) $(genv SCCACHE_DIR)" "READ_WRITE $tmp/c"
+check "  while the local disk, the machine's folder, is written (w8290)" "$(genv SCCACHE_LOCAL_RW_MODE) $(genv SCCACHE_DIR)" "READ_WRITE $(mjob "$tmp/c")"
 run GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main DEFAULT_BRANCH=develop SERVER=$S HEALTH=1 "${OIDCENV[@]}" >/dev/null
 check "main is the one ref that writes, whatever the repository's default branch" "$(genv FF_RUST_CACHE_UPLOAD)" 1
 
@@ -548,12 +568,12 @@ check "the machine's folder the stop step copies to" "$(genv FF_RUST_CACHE_COPY_
 run PATH="$tmp/bin:$tmp/bincyg:/usr/bin:/bin" RUNNER_OS=Windows "${PUSH[@]}" SERVER=$S HEALTH=1 "${OIDCENV[@]}" >/dev/null
 check "the job-local folder, when there is no machine folder" "$(genv SCCACHE_DIR)" "W:$PRIV"
 run PATH="$tmp/bin:$tmp/bincyg:/usr/bin:/bin" RUNNER_OS=Windows FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null
-check "the machine's folder a pull request reads" "$(genv SCCACHE_DIR)" "W:$tmp/c"
+check "the machine's folder a pull request reads" "$(genv SCCACHE_DIR)" "W:$(mjob "$tmp/c")"
 run PATH="$tmp/bin:$tmp/bincyg:/usr/bin:/bin" RUNNER_OS=Linux FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null
-check "not on Linux, even when cygpath is there" "$(genv SCCACHE_DIR)" "$tmp/c"
+check "not on Linux, even when cygpath is there" "$(genv SCCACHE_DIR)" "$(mjob "$tmp/c")"
 # Git Bash has a real cygpath in /usr/bin, which PATH cannot leave out: name one that is not there.
 run RUNNER_OS=Windows RUST_CACHE_CYGPATH=no-such-cygpath FF_COMPILE_CACHE_DIR="$tmp/c" >/dev/null
-check "no cygpath: left as it is" "$(genv SCCACHE_DIR)" "$tmp/c"
+check "no cygpath: left as it is" "$(genv SCCACHE_DIR)" "$(mjob "$tmp/c")"
 
 echo "a port that something else holds"
 # A Python that runs: on Windows python3 can be the Microsoft Store's stub, which is found but runs nothing.
@@ -708,7 +728,7 @@ mkdir -p "$tmp/bincygu"
 printf '#!/usr/bin/env bash\n[ "$1" = -u ] || exit 1\np=${2#?:}\necho "$TMPD/win${p//\\\\//}"\n' > "$tmp/bincygu/cygpath"; chmod +x "$tmp/bincygu/cygpath"
 mcf "FF_COMPILE_CACHE_URL=$S" "FF_COMPILE_CACHE_DIR=$tmp/c" "FF_COMPILE_CACHE_GB=3" "FF_SCCACHE=$tmp/mine" "FF_SCCACHE_PORT=4411"
 check "the file is read: exits 0" "$(run PATH="$tmp/binc:/usr/bin:/bin" HEALTH=1)" 0
-check "  its sccache (no FF_SCCACHE in the env, none on PATH) and its folder" "$(genv RUSTC_WRAPPER) $(genv SCCACHE_DIR)" "$tmp/mine $tmp/c"
+check "  its sccache (no FF_SCCACHE in the env, none on PATH) and its folder" "$(genv RUSTC_WRAPPER) $(genv SCCACHE_DIR)" "$tmp/mine $(mjob "$tmp/c")"
 check "  its port" "$(genv SCCACHE_SERVER_PORT)" 4411
 check "  its address is probed" "$(head -n 1 "$tmp/curl.log")" "-fs --connect-timeout 1 --max-time 2 $S/v1/health"
 check "  the job log says what it took" "$(count 'machine compile-cache config from .*: FF_COMPILE_CACHE_URL FF_COMPILE_CACHE_DIR FF_COMPILE_CACHE_GB FF_SCCACHE FF_SCCACHE_PORT$' "$tmp/log")" 1
@@ -724,7 +744,7 @@ mcf "FF_COMPILE_CACHE_URL=$S" "FF_COMPILE_CACHE_DIR=$tmp/c" "FF_COMPILE_CACHE_GB
 run PATH="$tmp/binc:/usr/bin:/bin" "${PUSH[@]}" HEALTH=1 >/dev/null
 check "  its cap (a write job's own folder)" "$(genv SCCACHE_CACHE_SIZE) $(genv FF_RUST_CACHE_GB)" "3G 3"
 run PATH="$tmp/binc:/usr/bin:/bin" FF_COMPILE_CACHE_DIR="$tmp/other" FF_SCCACHE_PORT=4499 HEALTH=1 >/dev/null
-check "the environment wins over the file: its folder and port; the rest still from the file" "$(genv SCCACHE_DIR) $(genv SCCACHE_SERVER_PORT) $(genv RUSTC_WRAPPER)" "$tmp/other 4499 $tmp/mine"
+check "the environment wins over the file: its folder and port; the rest still from the file" "$(genv SCCACHE_DIR) $(genv SCCACHE_SERVER_PORT) $(genv RUSTC_WRAPPER)" "$(mjob "$tmp/other") 4499 $tmp/mine"
 run PATH="$tmp/binc:/usr/bin:/bin" FF_COMPILE_CACHE_GB=8 "${PUSH[@]}" HEALTH=1 >/dev/null
 check "  and its cap" "$(genv SCCACHE_CACHE_SIZE)" "8G"
 run PATH="$tmp/binc:/usr/bin:/bin" SERVER=http://192.168.51.251:8791 LOCAL_DIR="$tmp/inputdir" LOCAL_GB=9 "${PUSH[@]}" HEALTH=1 >/dev/null
@@ -744,7 +764,7 @@ mcf "FF_COMPILE_CACHE_DIR=$tmp/c" "FF_SCCACHE=$tmp/mine" "FF_SCCACHE_PORT=4412"
 sed -i.bak 's/$/\r/' "$MCF"; rm -f "$MCF.bak"
 check "a file with Windows line ends (CRLF) is read the same" "$(run PATH="$tmp/binc:/usr/bin:/bin" >/dev/null; genv RUSTC_WRAPPER) $(genv SCCACHE_DIR) $(genv SCCACHE_SERVER_PORT)" "$tmp/mine $tmp/c 4412"
 printf 'FF_COMPILE_CACHE_DIR=%s\nFF_SCCACHE=%s' "$tmp/c" "$tmp/mine" > "$MCF"
-check "  and one with no final newline" "$(run PATH="$tmp/binc:/usr/bin:/bin" >/dev/null; genv RUSTC_WRAPPER) $(genv SCCACHE_DIR)" "$tmp/mine $tmp/c"
+check "  and one with no final newline" "$(run PATH="$tmp/binc:/usr/bin:/bin" >/dev/null; genv RUSTC_WRAPPER) $(genv SCCACHE_DIR)" "$tmp/mine $(mjob "$tmp/c")"
 
 mcf "FF_COMPILE_CACHE_URL=$S" "FF_COMPILE_CACHE_DIR=$tmp/c" "FF_SCCACHE=$tmp/mine" "FF_SCCACHE_PORT=4414"
 run PATH="$tmp/binc:/usr/bin:/bin" FF_COMPILE_CACHE_URL= HEALTH=1 >/dev/null
