@@ -363,10 +363,11 @@ copy_files() {
       ex=$((ex + 1))
     else
       t=.sccachetmp-$ekey-$$-$RANDOM$RANDOM
-      # a hard link, not mv: link(2) never follows a link at the key's name and never replaces what is there, so a link a
-      # worker plants between the check above and here takes nothing outside (review w8290, measured with mv). -P links a
-      # link at the temp name itself, never the file it names (macOS ln follows one without it: review w8290, measured).
-      if (set -C; cat -- "$f" > "$t") 2>/dev/null && ln -n -P -- "$t" "$ekey" 2>/dev/null; then
+      # renamed over the name, never written through it: rename(2) replaces a link a worker plants at the key's name
+      # between the check above and here, never follows it (review w8290 had plain mv follow a link to a folder: -T and
+      # -h take the name as it is). Not a hard link, as before: the start step's sweep removes every file with two names,
+      # and took a copy's in flight (review w8297 round 5 S1, measured: 94 entries of 3000 lost, 20% of sweeps failed).
+      if (set -C; cat -- "$f" > "$t") 2>/dev/null && { mv -fT -- "$t" "$ekey" 2>/dev/null || mv -fh -- "$t" "$ekey" 2>/dev/null; }; then
         n=$((n + 1))
       else
         fl=$((fl + 1))
@@ -937,13 +938,25 @@ if [ -n "$mach" ] && [ "$fence_os" != none ]; then
   # one not made yet would get no grant, and the fenced compilers could not write it (review w8297 round 3)
   [ -z "$tdir" ] || [ -e "$tdir" ] || mkdir -p "$tdir" 2>/dev/null
   mup=$(dirname -- "$mach")
-  if fence_dir && sweepfwd=$fwd && fence_build "$mach" "$fwd" && fence_holds "$fwd" "$mup" && sweepfence=("${fence[@]}") \
+  # The server's grants are the job's own folders: one that is / or the home folder, or holds the machine folder, would
+  # grant far more, so such a job does not use the folder (review w8297 round 5 S3: they were taken on trust).
+  wide=
+  for g in "$tmpd" "${TMPDIR:-}" "${GITHUB_WORKSPACE:-}" "$tdir"; do
+    [ -n "$g" ] || continue
+    gp=$(cd -P -- "$g" 2>/dev/null && pwd -P) || gp=$g
+    hp=$(cd -P -- "${HOME:-/nonexistent}" 2>/dev/null && pwd -P) || hp=
+    case "$gp" in /|"$hp"|"$hp"/) wide=$g ;; esac
+    case "$mach/" in "${gp%/}"/*) wide=$g ;; esac
+  done
+  if [ -n "$wide" ]; then
+    warn "not using the machine's compile cache folder '$mach': the job's folder '$wide' is / or the home folder or holds it (w8297)"; mach=
+  elif fence_dir && sweepfwd=$fwd && fence_build "$mach" "$fwd" && fence_holds "$fwd" "$mup" && sweepfence=("${fence[@]}") \
     && fence_build "$mach" "$tmpd" "${TMPDIR:-}" "${GITHUB_WORKSPACE:-}" "$tdir" "$dtemp" "$dcache" && fence_holds "$tmpd" "$mup"; then
     srvfence=("${fence[@]}")
     # The server may not write the tag (the sweep wrote it as it wants it): on macOS, where a rule can name one file.
     [ "$fence_os" != seatbelt ] || srvfence[2]="${srvfence[2]}(deny file-write* (literal \"$mach/CACHEDIR.TAG\") (literal \"$mach/preprocessor/CACHEDIR.TAG\"))"
     # a sweep that did not finish (its time limit) leaves the folder unused (review w8297 round 3)
-    sweep_mach "$mach" || { warn "not using the machine's compile cache folder '$mach': its sweep did not finish (w8297)"; mach=; }
+    sweep_mach "$mach" || { warn "not using the machine's compile cache folder '$mach': its sweep did not finish, or the folder moved or kept a link (w8297)"; mach=; }
   else
     warn "not using the machine's compile cache folder '$mach': its write fence ${fence_why:-failed} (w8297)"; mach=
   fi
