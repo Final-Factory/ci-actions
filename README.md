@@ -141,7 +141,7 @@ input and `FF_COMPILE_CACHE_URL=` (the way to opt out of the shared cache) win o
   server starts on the folder, a sweep inside the fence removes every link and hard-linked file in it; a sweep that does
   not finish, or a folder that moved or kept a link, sends the job to its own folder instead. A job whose temp folder,
   workspace or target is `/`, the home folder or holds the machine folder does not use it either. Windows has no fence:
-  see FF Factory's docs/ffu-sandboxes.md "The compile cache" (w8297, follow-up w8365).
+  see FF Factory's docs/ffu-sandboxes.md "The compile cache" (w8297; the route stays open within the risk lothsahn accepted in w8219, and no request for a Windows runner fence is open).
   Pull request code runs as the same user on the same runner, so the machine folder is something a pull request can
   fill, and a push to `main` must not publish what is in it: nothing a pull request leaves in the machine folder is
   uploaded. (Processes of the same user can still tamper with the job's own folder and with the sccache binary, as they can
