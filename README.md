@@ -155,7 +155,8 @@ input and `FF_COMPILE_CACHE_URL=` (the way to opt out of the shared cache) win o
   120 seconds at most, never failing the job), so pull requests on this machine hit what the push built, and a machine
   that cannot reach the server (no upload) still builds its pull requests from a warm local cache. Each file is copied to
   `<k0>/<k1>/.sccachetmp-<key>-<pid>-<random>`, from inside that folder and only when every step to it is a real folder
-  (a link there counts the entry as failed), opened only when no file or link has that name, and renamed when whole (sccache removes that prefix itself, and never reads it as an
+  (a link there counts the entry as failed), opened only when no file or link has that name, and hard-linked to the key when whole (a link never replaces
+  what is at the key, nor follows a link there), then the temp name is removed (sccache removes that prefix itself, and never reads it as an
   entry), so a killed copy leaves no half entry under a key. Then the copy holds the machine folder to `local-gb`: stray temp
   files over an hour old go, then the oldest entries by modification time until it is under the limit. The trim lists
   only sccache's entry layout (`<k0>/<k1>/<64-hex key>` and `preprocessor/<k0>/<k1>/<key>`) with a `find` run from inside

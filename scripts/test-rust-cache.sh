@@ -459,6 +459,10 @@ check "  the oldest entry goes, the file outside stays" "$(exists "$tmp/c/${KA:0
 rm -rf "$tmp/c" "$tmp/c2" "$tmp/victim"; mkdir -p "$tmp/c2"; ln -s "$tmp/c2" "$tmp/c"
 run SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c/" >/dev/null
 check "  a trailing slash does not hide the link (review w8290 D4)" "$(count "$tmp/c" "$tmp/genv") $(count 'is a link; not using it' "$tmp/log")" "0 1"
+# abspath (review w8290): a Windows path from Git Bash (RUNNER_TEMP, SCCACHE_DIR) is absolute; a relative one gets PWD
+eval "$(sed -n '/^abspath() {/,/^}/p' "$here/rust-cache.sh")"
+apath=; w=; for p in 'V:/ffw/_work/_temp/x.count' 'V:\ffw\_work\_temp\x.count' '/tmp/x' 'rel/x'; do abspath "$p"; w="${w}[${apath}]"; done
+check "abspath: V:/ and V:\\ paths and /paths stay as they are, a relative one is put under PWD" "$w" "[V:/ffw/_work/_temp/x.count][V:\\ffw\\_work\\_temp\\x.count][/tmp/x][$PWD/rel/x]"
 rm -f "$tmp/c"; rm -rf "$tmp/c2" "$tmp/victim"; mkdir -p "$tmp/c"
 run GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/feature SERVER=$S HEALTH=1 FF_COMPILE_CACHE_DIR="$tmp/c" "${OIDCENV[@]}" >/dev/null
 check "a push to another branch writes the machine's folder too" "$(genv SCCACHE_DIR) $(genv SCCACHE_LOCAL_RW_MODE)" "$tmp/c READ_WRITE"

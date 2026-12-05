@@ -89,7 +89,7 @@
 #   connect) or 28 (timed out), after 3 failures in a row, and at the latest at UPLOAD_SECONDS (120). If the
 #   breaker tripped, nothing is uploaded. Then, on a write job with a machine folder (FF_RUST_CACHE_COPY_TO),
 #   the private folder's entries are copied there (each to <k0>/<k1>/.sccachetmp-<key>-<pid> first, a name
-#   sccache never reads as an entry, then renamed), and the machine folder is trimmed to local-gb
+#   sccache never reads as an entry, then hard-linked to its key), and the machine folder is trimmed to local-gb
 #   (FF_RUST_CACHE_GB): the oldest files by mtime go first, and stray temp files over an hour old. All of it is
 #   bounded by RUST_CACHE_COPY_SECS (120). Neither step ever fails the job.
 #
@@ -310,9 +310,17 @@ rdir=
 # shellcheck disable=SC2329  # called from the functions run through run_limited
 real_dir() {
   local p=$1
-  while [ "${#p}" -gt 1 ] && [ "${p%/}" != "$p" ]; do p=${p%/}; done
+  while [ "${#p}" -gt 1 ] && { [ "${p%/}" != "$p" ] || [ "${p%\\}" != "$p" ]; }; do p=${p%/}; p=${p%\\}; done
   [ -d "$p" ] && [ ! -L "$p" ] || return 1
   rdir=$(cd -P -- "$p" 2>/dev/null && pwd -P) && [ -n "$rdir" ]
+}
+
+# abspath P: P as an absolute path in $apath (a Windows one, V:/... or V:\..., as Git Bash gives RUNNER_TEMP and
+# SCCACHE_DIR, is absolute already: review w8290), so it still names the same file after a cd.
+apath=
+# shellcheck disable=SC2329  # called from the functions run through run_limited
+abspath() {
+  case "$1" in /*|[A-Za-z]:[/\\]*) apath=$1 ;; *) apath=$PWD/$1 ;; esac
 }
 
 # shellcheck disable=SC2329  # called from copy_files
@@ -328,20 +336,21 @@ into_sub() {
     [ -d "$part" ] && [ ! -L "$part" ] && cd -P -- "$part" 2>/dev/null || return 1
     at=$at/$part
   done
-  [ "$(pwd -P)" = "$real/$sub" ] && [ "$at" = "$real/$sub" ]
+  # after cd -P, PWD is the physical path (no fork for pwd -P per entry)
+  [ "$PWD" = "$real/$sub" ] && [ "$at" = "$real/$sub" ]
 }
 
 # shellcheck disable=SC2329  # run through run_limited
 # copy_files SRC DST COUNTFILE GB: copy the cache entries of SRC (the job's private folder) into DST (the machine's
 # folder) where DST has none yet. Each is written from inside its <k0>/<k1> folder (into_sub) to a fresh
 # .sccachetmp-<key>-<pid>-<random> name opened only when no file or link is there (noclobber: review w8290 D3), a
-# name sccache never reads as an entry, and renamed to the key when whole: a copy that is killed leaves no half
+# name sccache never reads as an entry, and hard-linked to the key when whole: a copy that is killed leaves no half
 # entry under a key. Then DST is held to GB gigabytes (trim_files). "copied existed failed evicted" is kept in
 # COUNTFILE as it goes, as the run is under a time limit.
 copy_files() {
   local src=$1 dst=$2 cf=$3 gbcap=$4 n=0 ex=0 fl=0 ev=0 f t real
-  case "$cf" in /*) ;; *) cf=$PWD/$cf ;; esac
-  case "$src" in /*) ;; *) src=$PWD/$src ;; esac
+  abspath "$cf"; cf=$apath
+  abspath "$src"; src=$apath
   printf '0 0 0 0\n' > "$cf"
   real_dir "$dst" || return 0
   real=$rdir
@@ -353,11 +362,14 @@ copy_files() {
       ex=$((ex + 1))
     else
       t=.sccachetmp-$ekey-$$-$RANDOM$RANDOM
-      if (set -C; cat -- "$f" > "$t") 2>/dev/null && [ ! -e "$ekey" ] && [ ! -L "$ekey" ] && mv -f -- "$t" "$ekey" 2>/dev/null; then
+      # a hard link, not mv: link(2) never follows a link at the key's name and never replaces what is there, so a link a
+      # worker plants between the check above and here takes nothing outside (review w8290, measured with mv)
+      if (set -C; cat -- "$f" > "$t") 2>/dev/null && ln -n -- "$t" "$ekey" 2>/dev/null; then
         n=$((n + 1))
       else
-        [ -f "$t" ] && [ ! -L "$t" ] && rm -f -- "$t" 2>/dev/null; fl=$((fl + 1))
+        fl=$((fl + 1))
       fi
+      [ -f "$t" ] && [ ! -L "$t" ] && rm -f -- "$t" 2>/dev/null
     fi
     printf '%s %s %s %s\n' "$n" "$ex" "$fl" "$ev" > "$cf"
   done < <(find "$src" -type f 2>/dev/null)
@@ -374,7 +386,7 @@ copy_files() {
 # listed path holds no newline: no name of the layout can, and a line a newline split off holds no '/', so it is dropped.
 trim_files() {
   local dst=$1 cf=$2 gbcap=$3 n=0 ex=0 fl=0 ev=0 p lst capb total real
-  case "$cf" in /*) ;; *) cf=$PWD/$cf ;; esac
+  abspath "$cf"; cf=$apath
   read -r n ex fl ev < "$cf" 2>/dev/null
   real_dir "$dst" || return 0
   real=$rdir
@@ -632,8 +644,8 @@ fi
 # (w8290). A main push reads a fresh folder of its own instead, copied into `mach` at stop (see the header):
 # nothing a pull request wrote there can reach the shared cache.
 mach=${LOCAL_DIR:-${FF_COMPILE_CACHE_DIR:-}}
-# a trailing slash would make -L see the folder behind a link (review w8290 D4)
-while [ "${#mach}" -gt 1 ] && [ "${mach%/}" != "$mach" ]; do mach=${mach%/}; done
+# a trailing slash (or backslash, Windows) would make -L see the folder behind a link (review w8290 D4)
+while [ "${#mach}" -gt 1 ] && { [ "${mach%/}" != "$mach" ] || [ "${mach%\\}" != "$mach" ]; }; do mach=${mach%/}; mach=${mach%\\}; done
 if [ -n "$mach" ] && [ -L "$mach" ]; then
   # review w8290 D1: workers may write the folder's parent; the server and the trim below run outside any fence
   warn "the local compile cache folder '$mach' is a link; not using it"; mach=
