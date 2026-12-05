@@ -372,8 +372,11 @@ check "the server was asked about the entries first, in one curl (HEAD, no token
 check "the health probe comes before anything else (1 s to connect, 2 s in all)" "$(head -n 1 "$tmp/curl.log")" "-fs --connect-timeout 1 --max-time 2 $S/v1/health"
 check "the folder of its own was copied into the machine's: three entries, one of them was there" "$(grep '^rust-cache: copy to' "$tmp/log" | sed 's/, [0-9]* s$/, N s/')" "rust-cache: copy to the machine's cache folder $tmp/c: copied 2, already there 1, failed 0, evicted 0, N s"
 check "  the new ones are there, the one that was there is as it was, the planted one stays" "$(cat "$tmp/c/${K1:0:1}/${K1:1:1}/$K1") $(cat "$tmp/c/${K2:0:1}/${K2:1:1}/$K2") $(exists "$tmp/c/${KJUNK:0:1}/${KJUNK:1:1}/$KJUNK")" "zip-of-$K1 OLD yes"
-check "  no temporary file left, nothing but entries added" "$(find "$tmp/c" -name '.sccachetmp*' | wc -l | tr -d ' ') $(find "$tmp/c" -type f | wc -l | tr -d ' ')" "0 5"
-check "  CACHEDIR.TAG and the stray files were not copied" "$(exists "$tmp/c/CACHEDIR.TAG") $(exists "$tmp/c/a/b/short")" "no no"
+# w8297: on a fenced host the start step's sweep writes sccache's own CACHEDIR.TAG in the machine's folder (sweep_files).
+check "  no temporary file left, nothing but entries added (and, fenced, the sweep's tag)" "$(find "$tmp/c" -name '.sccachetmp*' | wc -l | tr -d ' ') $(find "$tmp/c" -type f | wc -l | tr -d ' ')" "0 $((5 + fenced))"
+check "  CACHEDIR.TAG and the stray files were not copied (fenced: the tag there is sccache's own, not the job's empty one)" \
+  "$(if [ -e "$tmp/c/CACHEDIR.TAG" ]; then head -n 1 "$tmp/c/CACHEDIR.TAG"; else echo no; fi) $(exists "$tmp/c/a/b/short")" \
+  "$(if [ "$fenced" = 1 ]; then echo 'Signature: 8a477f597d28d172789f06886806bc55'; else echo no; fi) no"
 
 echo "push to main: stop, the server already has some"
 stoprun "${OIDCENV[@]}" HEAD_HAS="/$K2" >/dev/null

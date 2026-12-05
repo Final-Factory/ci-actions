@@ -132,11 +132,14 @@ swapjob() {   # swapjob N EVENT REF: the folder is swapped after the start step
   jstop
   rm -f "$T/mach"; mv "$T/mach.real" "$T/mach"
 }
-( swapjob 7 pull_request refs/pull/7/merge; swapjob 7p push refs/heads/main ) > "$T/leg7.out" 2>&1
+( swapjob 7 pull_request refs/pull/7/merge ) > "$T/leg7a.out" 2>&1
+( swapjob 7p push refs/heads/main ) > "$T/leg7b.out" 2>&1
+cat "$T/leg7a.out" "$T/leg7b.out" > "$T/leg7.out"
 check "the builds went through" "$(grep -c 'BUILD FAILED' "$T/leg7.out")" 0
 check "nothing was written where the link leads" "$(vfiles)" 0
 check "  nor anything else changed there" "$(vstate)" "$before"
-check "  each stop step (a trim, a copy) left the folder alone: it is a link" "$(grep -c "cache folder .* is left as it is: it is a link" "$T/leg7.out")" 2
+lal() { [ "$(grep -c "cache folder .* is left as it is: it is a link" "$1")" -ge 1 ] && echo left || echo NOT; }
+check "  each job's stop step (a pull request's trim, a push's copy) left the folder alone: it is a link" "$(lal "$T/leg7a.out") $(lal "$T/leg7b.out") $(grep -c '^rust-cache: copy to' "$T/leg7b.out")" "left left 0"
 # racing: swapped and back as fast as the shell goes, through whole jobs (start, builds, stop)
 victims; before=$(vstate); fresh_mach; rm -f "$T/race.stop"
 (
