@@ -138,8 +138,7 @@ import os, sys
 a = sys.argv[1:]
 i = a.index('--')
 with open(os.path.join(os.environ['TMPD'], 'fence.log'), 'a') as f:
-    f.write(' '.join(a[:i]) + '
-')
+    f.write(' '.join(a[:i]) + chr(10))
 os.execvp(a[i + 1], a[i + 1:])
 FAKE
 fenced=0; case "$(uname -s)" in Linux|Darwin) fenced=1 ;; esac
@@ -180,7 +179,7 @@ count() { [ -f "$2" ] || { echo 0; return; }; grep -c -- "$1" "$2" || true; }
 stoprun() {
   local envs=() l
   while IFS= read -r l; do [ -n "$l" ] && envs+=("$l"); done < "$tmp/genv"
-  keep=1; run VERB=stop "${envs[@]}" "$@"; keep=
+  keep=1; run VERB=stop ${envs[@]+"${envs[@]}"} "$@"; keep=
 }
 # entry KEY [DIR]: a cache entry where sccache puts it (<k0>/<k1>/<key>), by default in the folder a write job
 # starts for itself.

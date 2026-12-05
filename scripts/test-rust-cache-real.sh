@@ -130,5 +130,6 @@ stop5=$(sed -n 's/^STOP //p' "$T/leg5.out")
 check "stop probes the server, finds it stuck, uploads nothing and says so" "$(grep -c 'nothing uploaded: the shared cache server .* does not answer' "$T/leg5.out") $(req "$m5" | grep -c '^PUT ')" "1 0"
 within "  and takes seconds, not minutes" "$stop5" 20
 
+[ "$fail" -eq 0 ] || { echo "what rust-cache said:"; grep -h "rust-cache" "$T"/leg*.out | sort -u | head -40; }
 printf '\n%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

@@ -149,7 +149,7 @@ jobs:
         if: runner.os == 'Linux'
         env:
           FF_COMMIT: 9bdcbf7b03c041427ff7f598f677a8da430155bd
-          FENCE_SHA256: e7b7e710111424b063cdcc9607be6b3381ef97a4fba8d16438aeabfc0250b2df
+          FENCE_SHA256: 9e51afa06f187d4e3d7862cf056e54c99fc1c4b9e58d658dcd280f3264f58e04
         run: |
           f="$RUNNER_TEMP/ff-fence/ff-landlock.py"
           mkdir -p "$(dirname "$f")"
