@@ -241,6 +241,11 @@ check "one curl, the probe, 1 s to connect, 2 s in all, no retry" "$(cat "$tmp/c
 check "local only: no multi-level settings (a one-entry chain is the plain setting)" "$(count MULTILEVEL "$tmp/genv")" 0
 check "the local folder exists" "$([ -d "$tmp/c" ] && echo yes)" yes
 check "the summary: no shared cache" "$(grep '^rust-cache: sccache is on' "$tmp/log")" "rust-cache: sccache is on: local $tmp/c (READ_WRITE)$fsum, shared none"
+check "a pull request writes the machine's folder (w8290)" "$(genv SCCACHE_LOCAL_RW_MODE)" READ_WRITE
+check "no remote settings" "$(count WEBDAV "$tmp/genv")" 0
+check "the server is started and its wrapper set" "$(genv RUSTC_WRAPPER)" "$tmp/bin/sccache"
+check "the server was started with the settings" "$(grep -c '^SCCACHE_DIR=' "$tmp/scc.env")" 1
+check "the machine's folder is written, its server never evicts, and stop holds it to the machine's cap (w8290, review D1/D2)" "$(genv SCCACHE_CACHE_SIZE) $(senv SCCACHE_CACHE_SIZE) $(genv FF_RUST_CACHE_TRIM) $(genv FF_RUST_CACHE_GB)" "$(mcap 10) 1000000G $tmp/c 10"
 if [ "$fenced" = 1 ]; then
   # review w8297 round 5 S3: the server's fence grants the job's own folders; one that is /, the home folder or holds the
   # machine's folder would grant far more, so such a job does not use the machine's folder
@@ -249,15 +254,10 @@ if [ "$fenced" = 1 ]; then
     killbrk; mkdir -p "$tmp/c"
     # shellcheck disable=SC2086  # $w is the assignments, split on purpose
     run FF_COMPILE_CACHE_DIR="$tmp/c" $w >/dev/null
-    check "a job with $w does not use the machine's folder" "$(grep -c "is / or the home folder or holds it" "$tmp/log") $([ "$(senv SCCACHE_DIR)" = "$tmp/c" ] && echo machine || echo own)" "1 own"
+    check "a job with $w does not use the machine's folder" "$(grep -c "is / or the home folder or holds it" "$tmp/log") $([ "$(senv SCCACHE_DIR)" = "$tmp/c" ] && echo machine || echo not-machine)" "1 not-machine"
   done
   killbrk
 fi
-check "a pull request writes the machine's folder (w8290)" "$(genv SCCACHE_LOCAL_RW_MODE)" READ_WRITE
-check "no remote settings" "$(count WEBDAV "$tmp/genv")" 0
-check "the server is started and its wrapper set" "$(genv RUSTC_WRAPPER)" "$tmp/bin/sccache"
-check "the server was started with the settings" "$(grep -c '^SCCACHE_DIR=' "$tmp/scc.env")" 1
-check "the machine's folder is written, its server never evicts, and stop holds it to the machine's cap (w8290, review D1/D2)" "$(genv SCCACHE_CACHE_SIZE) $(senv SCCACHE_CACHE_SIZE) $(genv FF_RUST_CACHE_TRIM) $(genv FF_RUST_CACHE_GB)" "$(mcap 10) 1000000G $tmp/c 10"
 
 HEALTHLINE="-fs --connect-timeout 1 --max-time 2 $S/v1/health"
 CHECKLINE="-s -o /dev/null -w %{http_code} --connect-timeout 1 --max-time 3 $S/cache/Final-Factory_ffu/.sccache_check"
