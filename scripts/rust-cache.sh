@@ -20,17 +20,25 @@
 # a server that stalls a PUT would hang the cargo build for good. So the sccache server always runs with
 # SCCACHE_WEBDAV_RW_MODE=READ_ONLY and never holds a write token. A job that may write (a push to
 # refs/heads/main, the one ref the server grants writes to) fills a local folder during the build and `stop`
-# uploads it to the server, each PUT and the whole upload under a time limit.
+# uploads its entries to the server, each PUT and the whole upload under a time limit.
 #
-# Nothing a pull request leaves in the machine folder is uploaded. Pull request code runs as the same user on
-# the same runner, and every job writes the machine's cache folder (FF_COMPILE_CACHE_DIR) directly, READ_WRITE,
-# held to the machine's cap (local-gb) by the stop step, which refuses links (trim_files). The accepted
-# risk (lothsahn, w8290): a tampered build can plant an entry that later builds on the machine reuse. A job that
-# writes the shared server (a push to main) therefore does not read it: its disk level is a fresh
-# folder of its own under RUNNER_TEMP, READ_WRITE, and `stop` uploads from that folder alone. (Processes of the
-# same user can still tamper with that folder, or with the sccache binary, during the job, as they can with the
-# toolchain: this closes the shared server, not the machine.) Afterwards `stop` copies the folder's entries into
-# the machine folder (a local copy, existing entries kept, the folder then held to its size cap).
+# Every job writes the machine's cache folder (FF_COMPILE_CACHE_DIR) directly, READ_WRITE, held to the machine's
+# cap (local-gb) by the stop step, which refuses links (trim_files). Pull request code runs as the same user on the
+# same runner. The accepted risk (lothsahn, w8290): a tampered build can plant an entry that later builds on the
+# machine reuse.
+#
+# A push to main reads and writes that folder like every other job (w8507). lothsahn, 2026-12-06, about the cache on
+# pushes to main: "Stop worrying about whether workers poison the cache. Make it work so that we get the maximum speed
+# up. Workers generally do trustworthy things, but we want to block most mistakes". (Until then a main push built in
+# a fresh folder of its own, so that nothing a pull request left in the machine folder could reach the shared server,
+# and it compiled cold: minutes on Windows.) What the push uploads is held to the entries it wrote or used: `start`
+# makes a marker file before the server starts, and `stop` uploads only the entries of the machine folder that are
+# newer than it (find -newer; sccache 0.20.1's disk level sets an entry's mtime to now when it reads it as a hit).
+# An entry another job left there before the start, which this job did not use, is not uploaded: that blocks most
+# mistakes. The accepted risk, plainly: an entry another job planted in the machine folder that the main push then
+# reuses, or one a concurrent job on the same machine writes during the main push, can be uploaded to the shared
+# server. A machine with no usable folder, whose push to main can upload, builds in a fresh folder of its own under
+# RUNNER_TEMP, READ_WRITE, and `stop` uploads all of it.
 #
 # start:
 #   - local: an FFBox job. Its workspace entry from the host's folder cache already holds the warm target
@@ -51,8 +59,8 @@
 #     sccache server that goes away mid-build does not fail the build). stop reports it and uploads nothing.
 #   - Writing the shared server is a push to refs/heads/main, and only then, whatever a repository's default
 #     branch is. Such a job that can reach the server and has an OIDC token available (`permissions: id-token:
-#     write`) will upload at stop, from the private folder described above, which `stop` also copies into the
-#     machine's folder. Every other job reads and writes the machine's folder directly.
+#     write`) will upload at stop what it wrote or used in the machine's folder (above), or all of its own folder
+#     when it has no machine folder. Every job reads and writes the machine's folder directly.
 #   - Everything is exported to the job's later steps through GITHUB_ENV, and to the sccache server started
 #     here. The server's start is checked by the exit status of `sccache --start-server` itself (not by
 #     --show-stats, which exits 0 with zero counts when no server is running): a server that will not start
@@ -78,8 +86,10 @@
 #   `if: always()`. On a write job that started with FF_RUST_CACHE_UPLOAD=1 it then uploads, with the job's
 #   OIDC token (the ACTIONS_ID_TOKEN_REQUEST_* variables exist in every step of a job with `id-token: write`),
 #   exchanged at $server/v1/token for a short-lived write token, masked and kept off every command line
-#   (curl reads its config from stdin). It uploads each file of the private folder to the key sccache itself
-#   would read it from. sccache's disk layout is <dir>/<k0>/<k1>/<key> and its WebDAV layout is
+#   (curl reads its config from stdin). It uploads each entry of the folder to the key sccache itself would
+#   read it from: with a machine folder (FF_RUST_CACHE_UPLOAD_DIR) only those newer than the start step's marker
+#   (FF_RUST_CACHE_UPLOAD_SINCE), which stop reads along the folder's physical path (real_dir), through no link;
+#   with a folder of the job's own, all of them. sccache's disk layout is <dir>/<k0>/<k1>/<key> and its WebDAV layout is
 #   <prefix>/<k0>/<k1>/<k2>/<key>, k0 k1 k2 the first three characters of the 64-hex key (checked against
 #   sccache 0.20.1: a file uploaded this way is a hit for a later read-only job). A file the server already
 #   has (a HEAD answers 2xx: with both levels on, sccache copies what it reads from the server into the disk
@@ -87,11 +97,9 @@
 #   per entry. First /v1/health is probed (1 s to connect, 2 s in all): a server that does not answer means no
 #   upload. Each PUT has 2 s to connect and 30 s in all; the upload ends at the first curl exit 7 (cannot
 #   connect) or 28 (timed out), after 3 failures in a row, and at the latest at UPLOAD_SECONDS (120). If the
-#   breaker tripped, nothing is uploaded. Then, on a write job with a machine folder (FF_RUST_CACHE_COPY_TO),
-#   the private folder's entries are copied there (each to <k0>/<k1>/.sccachetmp-<key>-<pid> first, a name
-#   sccache never reads as an entry, then renamed to its key), and the machine folder is trimmed to local-gb
-#   (FF_RUST_CACHE_GB): the oldest files by mtime go first, and stray temp files over an hour old. All of it is
-#   bounded by RUST_CACHE_COPY_SECS (120). Neither step ever fails the job.
+#   breaker tripped, nothing is uploaded. Then, on a job with a machine folder (FF_RUST_CACHE_TRIM), the machine
+#   folder is trimmed to local-gb (FF_RUST_CACHE_GB): the oldest files by mtime go first, and stray temp files
+#   over an hour old. The trim is bounded by RUST_CACHE_COPY_SECS (120). Neither step ever fails the job.
 #
 # Env (from action.yml): VERB (start|stop), SERVER (the cache address), LOCAL_DIR, LOCAL_GB, BASEDIRS (extra
 # sccache base directories, one per line), UPLOAD_SECONDS. RUST_CACHE_START_SECS, RUST_CACHE_CALL_SECS,
@@ -102,8 +110,8 @@
 # FF_COMPILE_CACHE_DIR, FF_COMPILE_CACHE_GB, FF_COMPILE_CACHE_FENCE (Linux: FF Factory's ff-landlock.py), FF_SCCACHE, FF_SCCACHE_PORT (the daemon's unique port for this
 # runner's sccache server; else a hash of the runner's name), from the environment or, for those it does not
 # have, from `<dirname RUNNER_TEMP>/.ff-compile-cache.env` (machine-config.sh). From the start step, for stop: FF_RUST_CACHE_ON,
-# FF_RUST_CACHE_UPLOAD, FF_RUST_CACHE_SERVER, FF_RUST_CACHE_COPY_TO, FF_RUST_CACHE_GB, FF_RUST_CACHE_SCC (the sccache it
-# started, which stop runs first), and the SCCACHE_* it set.
+# FF_RUST_CACHE_UPLOAD, FF_RUST_CACHE_SERVER, FF_RUST_CACHE_UPLOAD_DIR, FF_RUST_CACHE_UPLOAD_SINCE, FF_RUST_CACHE_TRIM,
+# FF_RUST_CACHE_GB, FF_RUST_CACHE_SCC (the sccache it started, which stop runs first), and the SCCACHE_* it set.
 #
 # Never fails a job for a cache. Only a caller's mistake (an unknown verb) exits non-zero.
 # Plain bash and POSIX tools, so it runs in Git Bash on Windows as well as on macOS and Linux.
@@ -164,7 +172,7 @@ ff_machine_config
 tmpd=${RUNNER_TEMP:-${TMPDIR:-/tmp}}
 
 case "${VERB:-}" in
-  start|stop|_copy|_trim|_sweep|_mkdir) ;;
+  start|stop|_trim|_sweep|_mkdir) ;;
   *) echo "::error::rust-cache: verb must be start or stop, not '${VERB:-}'"; exit 2 ;;
 esac
 
@@ -224,13 +232,16 @@ entry_key() {
 }
 
 # shellcheck disable=SC2329  # run through run_limited
-# upload_files ENDPOINT PREFIX DIR TOKEN COUNTFILE: PUT every cache entry under DIR. DIR is the job's own
-# private folder: all of it is what this job's sccache wrote or read back from the server.
+# upload_files ENDPOINT PREFIX DIR TOKEN COUNTFILE [SINCE]: PUT every cache entry under DIR. With SINCE (a file), only
+# entries newer than it: DIR is then the machine's folder, and what this job wrote or used (a disk hit sets the entry's mtime
+# to now) is newer than the marker the start step made; what other jobs left before it is not. Without SINCE, DIR is the
+# job's own folder: all of it is what this job's sccache wrote or read back from the server. find follows no link.
 # Runs under run_limited, so it keeps its counts in COUNTFILE as it goes: "uploaded present big failed
 # state", state ok; fails when it gave up after three failures in a row; dead when the server did not
 # answer (curl exit 7, cannot connect, or 28, timed out) and the rest was not tried.
 upload_files() {
-  local ep=$1 prefix=$2 dir=$3 tok=$4 cf=$5
+  local ep=$1 prefix=$2 dir=$3 tok=$4 cf=$5 since=${6:-} newer=()
+  [ -z "$since" ] || newer=(-newer "$since")
   local up=0 present=0 big=0 fail=0 consec=0 state=ok f url size rc ncand nres
   local cand=$cf.cands heads=$cf.heads have=$cf.have todo=$cf.todo
   printf '0 0 0 0 ok\n' > "$cf"
@@ -244,7 +255,7 @@ upload_files() {
     else
       printf '%s\t%s/%s/%s/%s/%s/%s\n' "$f" "$ep" "$prefix" "${ekey:0:1}" "${ekey:1:1}" "${ekey:2:1}" "$ekey" >> "$cand"
     fi
-  done < <(find "$dir" -type f 2>/dev/null)
+  done < <(find "$dir" -type f ${newer[@]+"${newer[@]}"} 2>/dev/null)
   printf '%s %s %s %s %s\n' "$up" "$present" "$big" "$fail" "$state" > "$cf"
   [ -s "$cand" ] || return 0
   # What the server has already: one curl process, its URLs in a config on stdin, a line "status url" each.
@@ -279,8 +290,17 @@ upload_files() {
 
 # The upload at the end of a write job.
 upload_main() {
-  local server=${FF_RUST_CACHE_SERVER:-} dir=${SCCACHE_DIR:-}
+  local server=${FF_RUST_CACHE_SERVER:-} dir=${SCCACHE_DIR:-} since=
   local prefix=${SCCACHE_WEBDAV_KEY_PREFIX:-} cap=${UPLOAD_SECONDS:-120} cf up present big fail state rc
+  # The machine's folder (w8507): only what is newer than the start step's marker, read along its physical path (real_dir),
+  # never through a link. A marker that is gone uploads nothing, never the whole folder.
+  if [ -n "${FF_RUST_CACHE_UPLOAD_DIR:-}" ]; then
+    since=${FF_RUST_CACHE_UPLOAD_SINCE:-}
+    if [ -z "$since" ] || [ ! -f "$since" ] || [ -L "$since" ] || ! real_dir "$FF_RUST_CACHE_UPLOAD_DIR"; then
+      say "nothing uploaded: the machine's cache folder or the start step's marker is gone, or the folder is a link"; return 0
+    fi
+    dir=$rdir
+  fi
   if [ -z "$server" ] || [ -z "$prefix" ] || [ ! -d "$dir" ]; then
     say "nothing uploaded: the start step left no folder to upload from"; return 0
   fi
@@ -291,7 +311,7 @@ upload_main() {
   write_token "$server" || return 0
   cf=$tmpd/sccache-upload-$$.count
   SECONDS=0
-  run_limited "$cap" upload_files "$server/cache" "$prefix" "$dir" "$wtoken" "$cf" 2>/dev/null
+  run_limited "$cap" upload_files "$server/cache" "$prefix" "$dir" "$wtoken" "$cf" "$since" 2>/dev/null
   rc=$?
   up=0 present=0 big=0 fail=0 state=ok
   read -r up present big fail state < "$cf" 2>/dev/null
@@ -323,7 +343,7 @@ abspath() {
   case "$1" in /*|[A-Za-z]:[/\\]*) apath=$1 ;; *) apath=$PWD/$1 ;; esac
 }
 
-# shellcheck disable=SC2329  # called from copy_files
+# shellcheck disable=SC2329  # called from trim_files
 # into_sub REAL SUB [make]: cd into REAL/SUB (SUB is "<k0>/<k1>" or "preprocessor/<k0>/<k1>"), making each missing
 # folder with `make`, and only when every step is a real folder of REAL: a link there fails. A check, not a lock:
 # a worker that can write the folder (shared_lock off or warn) and swaps a link in and out while it runs can still redirect one (review w8290, measured: 10 in 16,595 with a k0 swapped
@@ -339,47 +359,6 @@ into_sub() {
   done
   # after cd -P, PWD is the physical path (no fork for pwd -P per entry)
   [ "$PWD" = "$real/$sub" ] && [ "$at" = "$real/$sub" ]
-}
-
-# shellcheck disable=SC2329  # run through run_limited
-# copy_files SRC DST COUNTFILE GB: copy the cache entries of SRC (the job's private folder) into DST (the machine's
-# folder) where DST has none yet. Each is written from inside its <k0>/<k1> folder (into_sub) to a fresh
-# .sccachetmp-<key>-<pid>-<random> name (random, and opened with noclobber, which refuses a regular file or a link to one there: review w8290 D3), a
-# name sccache never reads as an entry, and renamed to the key when whole: a copy that is killed leaves no half
-# entry under a key. Then DST is held to GB gigabytes (trim_files). "copied existed failed evicted" is kept in
-# COUNTFILE as it goes, as the run is under a time limit.
-copy_files() {
-  local src=$1 dst=$2 cf=$3 gbcap=$4 n=0 ex=0 fl=0 ev=0 f t real
-  abspath "$cf"; cf=$apath
-  abspath "$src"; src=$apath
-  printf '0 0 0 0\n' > "$cf"
-  real_dir "$dst" || return 0
-  real=$rdir
-  while IFS= read -r f; do
-    entry_key "$f" "$src" || continue
-    if ! into_sub "$real" "${ekey:0:1}/${ekey:1:1}" make; then
-      fl=$((fl + 1))
-    elif [ -e "$ekey" ] || [ -L "$ekey" ]; then
-      ex=$((ex + 1))
-    else
-      t=.sccachetmp-$ekey-$$-$RANDOM$RANDOM
-      # renamed over the name, never written through it: rename(2) replaces a link a worker plants at the key's name
-      # between the check above and here, never follows it (review w8290 had plain mv follow a link to a folder: -T and
-      # -h take the name as it is). Not a hard link, as before: the start step's sweep removes every file with two names,
-      # and took a copy's in flight (review w8297 round 5 S1, measured: 94 entries of 3000 lost, 20% of sweeps failed).
-      # counted only when the temp name is gone (uutils mv prints its help for -h and exits 0: review w8297 round 6)
-      if (set -C; cat -- "$f" > "$t") 2>/dev/null && { mv -fT -- "$t" "$ekey" 2>/dev/null || mv -fh -- "$t" "$ekey" 2>/dev/null; } \
-        && [ ! -e "$t" ] && [ ! -L "$t" ]; then
-        n=$((n + 1))
-      else
-        fl=$((fl + 1))
-      fi
-      [ -f "$t" ] && [ ! -L "$t" ] && rm -f -- "$t" 2>/dev/null
-    fi
-    printf '%s %s %s %s\n' "$n" "$ex" "$fl" "$ev" > "$cf"
-  done < <(find "$src" -type f 2>/dev/null)
-  cd / || return 0
-  trim_files "$real" "$cf" "$gbcap"
 }
 
 # shellcheck disable=SC2329  # run through run_limited
@@ -428,7 +407,7 @@ trim_files() {
 # sweep_files DIR CF: run inside the narrow fence (the folder and a fresh folder of the fence's own, fence_dir) before
 # each start of the server:
 # removes every file in the folder with a second name (a hard link: one to a file outside, made before the workers'
-# fences refused them, w8297, would have the server write that file; sccache makes none, and the copy makes none since
+# fences refused them, w8297, would have the server write that file; sccache makes none (and the copy that once ran here made none since
 # review w8297 round 5 S1), and everything that is neither a file nor a folder
 # (a symbolic link, which then leads nowhere; a FIFO at CACHEDIR.TAG, which would hang the server's first read). find
 # -delete removes each by its name in the folder find holds open (review w8297 N1: `-exec rm {} +` resolved the path
@@ -463,10 +442,9 @@ put_tag() {
 # CACHEDIR_TAG_CONTENTS of sccache 0.20.1 (src/lru_disk_cache/mod.rs), less its last newline.
 sctag=$(printf 'Signature: 8a477f597d28d172789f06886806bc55\n#\n# This file is a cache directory tag created by sccache.\n# For information about cache directory tags, see:\n#\thttps://bford.info/cachedir/')
 
-# The stop step's copy and trim of the machine's folder run as this script again, inside the fence (fence_build): VERB _copy
-# and _trim (and the start's _sweep), the function's arguments after it.
+# The stop step's trim of the machine's folder runs as this script again, inside the fence (fence_build): VERB _trim
+# (and the start's _sweep), the function's arguments after it.
 case "$VERB" in
-  _copy) copy_files "$@"; exit 0 ;;
   _trim) trim_files "$@"; exit 0 ;;
   _sweep) sweep_files "$@"; exit ;;
   _mkdir) mkdir -- "$1" 2>/dev/null; exit 0 ;;
@@ -479,7 +457,7 @@ esac
 # Outside a fence, the server and the trim would write or delete wherever such a link leads, with the machine user's
 # rights. So on Linux and macOS every process that writes the machine's folder runs inside a write fence: the sccache
 # server (and the compilers it runs) may write only that folder and this job's own folders (its temp folders, its
-# workspace, an absolute CARGO_TARGET_DIR), the sweep, copy and trim only that folder and the job's temp folder. A link
+# workspace, an absolute CARGO_TARGET_DIR), the sweep and the trim only that folder and the job's temp folder. A link
 # there then leads nowhere else. The machine's folder is given to the fence by the physical path phys_dir checked, never
 # resolved again (fence_build's exact folder): a worker that swaps the folder itself for a link gets no fence around
 # where it leads (Linux: ff-landlock.py --rw-nofollow grants nothing for a link; macOS: Seatbelt checks the path a write
@@ -583,25 +561,25 @@ phys_dir() {
   [ "$rp" = "${pp%/}/$b" ] || return 1
   pdir=$rp
 }
-# in_fence SECS VERB ARGS...: this script's VERB (_copy, _trim) under run_limited, inside `fence` when there is one.
+# in_fence SECS VERB ARGS...: this script's VERB (_trim, _sweep) under run_limited, inside `fence` when there is one.
 self=${BASH_SOURCE[0]}
 in_fence() {
   local secs=$1 v=$2
   shift 2
   if [ "${#fence[@]}" -eq 0 ]; then
-    case "$v" in _copy) run_limited "$secs" copy_files "$@" ;; _trim) run_limited "$secs" trim_files "$@" ;; _sweep) run_limited "$secs" sweep_files "$@" ;; esac
+    case "$v" in _trim) run_limited "$secs" trim_files "$@" ;; _sweep) run_limited "$secs" sweep_files "$@" ;; esac
   else
     run_limited "$secs" env VERB="$v" "${fence[@]}" bash "$self" "$@" >/dev/null
   fi
 }
 # fence_dir: a new empty folder in the job's temp folder, in $fwd, the only one besides the machine's that the narrow
-# fence (the sweep, the copy, the trim) may write: their count and list files go there. Review w8297 N1: a fence that
+# fence (the sweep, the trim) may write: their count and list files go there. Review w8297 N1: a fence that
 # granted all of the job's temp folder let a link swapped in for the machine's folder lead a delete there.
 fwd=
 fence_dir() {
   fwd=$(mktemp -d "$tmpd/ff-fence.XXXXXX" 2>/dev/null) && [ -d "$fwd" ] && [ ! -L "$fwd" ] || { fence_why="no folder of its own could be made in $tmpd"; fwd=; return 1; }
 }
-# stop_fence DST: the fence for the stop step's copy and trim of DST (it and a new folder of its own, fence_dir), or a
+# stop_fence DST: the fence for the stop step's trim of DST (it and a new folder of its own, fence_dir), or a
 # warning and a failure when it cannot be built or does not hold. DST is the physical path the start step checked and
 # handed on; one that resolves to anything else now (the folder, or one that holds it, swapped for a link) is refused
 # (review w8297 S6).
@@ -626,26 +604,8 @@ count_entries() {
       | grep -cE '^\./(preprocessor/)?[0-9a-f]/[0-9a-f]/[0-9a-f]{64}$' )
 }
 
-# After the upload: the private folder's entries go into the machine's folder.
-copy_main() {
-  local src=${SCCACHE_DIR:-} dst=${FF_RUST_CACHE_COPY_TO:-} cf n ex fl ev rc
-  [ -d "$src" ] && [ -d "$dst" ] || { say "nothing copied to the machine's cache folder: it or the job's own folder is gone"; return 0; }
-  stop_fence "$dst" || return 0
-  cf=${fwd:-$tmpd}/sccache-copy-$$.count
-  printf '0 0 0 0\n' > "$cf"
-  SECONDS=0
-  in_fence "$copysecs" _copy "$src" "$fdst" "$cf" "${FF_RUST_CACHE_GB:-}" 2>/dev/null
-  rc=$?
-  n=0 ex=0 fl=0 ev=0
-  read -r n ex fl ev < "$cf" 2>/dev/null
-  rm -f "$cf" "$cf.lst" "$cf.lst.e" "$cf.lst.d"
-  say "copy to the machine's cache folder $dst: copied $n, already there $ex, failed $fl, evicted $ev, $SECONDS s"
-  [ "$rc" -ne 0 ] && warn "the copy was stopped at its time limit of $copysecs s"
-  return 0
-}
-
 # After a job that wrote the machine's folder directly (w8290): its server never evicts (see start), so the folder is
-# held to its cap here, by the same trim as copy_main's.
+# held to its cap here.
 trim_main() {
   local dst=${FF_RUST_CACHE_TRIM:-} cf ev rc
   [ -d "$dst" ] || return 0
@@ -779,7 +739,7 @@ if [ "$VERB" = stop ]; then
     say "no compile cache was started; nothing to stop"; exit 0
   fi
   if [ -z "$scc" ]; then
-    warn "the start step started sccache, but this step finds none (FF_RUST_CACHE_SCC '${FF_RUST_CACHE_SCC:-}', FF_SCCACHE '${FF_SCCACHE:-}', none on PATH): its server is left to its idle timeout and nothing is copied or uploaded"
+    warn "the start step started sccache, but this step finds none (FF_RUST_CACHE_SCC '${FF_RUST_CACHE_SCC:-}', FF_SCCACHE '${FF_SCCACHE:-}', none on PATH): its server is left to its idle timeout and nothing is trimmed or uploaded"
     exit 0
   fi
   bp=; [ -s "$brk_pid" ] && read -r bp < "$brk_pid"
@@ -809,7 +769,6 @@ if [ "$VERB" = stop ]; then
   elif [ "${FF_RUST_CACHE_UPLOAD:-}" = 1 ]; then
     upload_main
   fi
-  [ -n "${FF_RUST_CACHE_COPY_TO:-}" ] && copy_main
   [ -n "${FF_RUST_CACHE_TRIM:-}" ] && trim_main
   exit 0
 fi
@@ -908,9 +867,9 @@ mkdir_in() {
   in_fence "$callsecs" _mkdir "$d/$(basename -- "$1")" 2>/dev/null
   [ -d "$1" ] && [ ! -L "$1" ]
 }
-# The local cache. `mach` is the machine's folder, which every job but a main push reads and writes directly
-# (w8290). A main push reads a fresh folder of its own instead, copied into `mach` at stop (see the header):
-# nothing a pull request wrote there can reach the shared cache.
+# The local cache. `mach` is the machine's folder, which every job reads and writes directly (w8290), a push to main
+# too (w8507): that one uploads at stop only the entries newer than a marker made at its start (see the header). A fresh
+# folder of its own is for a push to main that can upload but has no usable `mach`.
 mach=${LOCAL_DIR:-${FF_COMPILE_CACHE_DIR:-}}
 # a trailing slash (or backslash, Windows) would make -L see the folder behind a link (review w8290 D4)
 while [ "${#mach}" -gt 1 ] && { [ "${mach%/}" != "$mach" ] || [ "${mach%\\}" != "$mach" ]; }; do mach=${mach%/}; mach=${mach%\\}; done
@@ -926,7 +885,7 @@ fi
 # w8297: on Linux and macOS whatever writes the machine's folder runs in a write fence (see "the fence" above). Its server
 # may write that folder, this job's temp folders, its workspace and an absolute CARGO_TARGET_DIR set by now (where the
 # compilers it runs write: a target folder named only in .cargo/config.toml, or set by a later step, outside these is
-# not writable, and such a build fails); the sweep, and the stop step's copy and trim, run in a narrower one (the folder
+# not writable, and such a build fails); the sweep, and the stop step's trim, run in a narrower one (the folder
 # and the job's temp folder). No fence: no machine folder.
 if [ -n "$mach" ] && [ "$fence_os" != none ]; then
   if phys_dir "$mach"; then mach=$pdir; else warn "not using the machine's compile cache folder '$mach': it is a link or gone (w8297)"; mach=; fi
@@ -965,13 +924,10 @@ if [ -n "$mach" ] && [ "$fence_os" != none ]; then
   fi
 fi
 ldir=$mach
-copyto=
-if [ "$write" = 1 ] && { [ "$upload" = 1 ] || [ -n "$mach" ]; }; then
+if [ "$write" = 1 ] && [ "$upload" = 1 ] && [ -z "$mach" ]; then
   ldir=$tmpd/sccache-job-cache
   rm -rf "$ldir" 2>/dev/null
-  if mkdir -p "$ldir" 2>/dev/null; then
-    copyto=$mach
-  else
+  if ! mkdir -p "$ldir" 2>/dev/null; then
     warn "cannot create the job's own cache folder '$ldir'; this job uses no local cache and uploads nothing"
     ldir=; upload=0
   fi
@@ -1016,7 +972,7 @@ case "$gb" in ''|*[!0-9]*) gb=0 ;; *) [ "${#gb}" -le 6 ] && gb=$((10#$gb)) || gb
 mode=READ_WRITE
 cap="${gb}G"
 trim=
-if [ -n "$ldir" ] && [ -z "$copyto" ] && [ "$ldir" = "$mach" ]; then cap=1000000G; trim=$mach; fi
+if [ -n "$ldir" ] && [ "$ldir" = "$mach" ]; then cap=1000000G; trim=$mach; fi
 if [ -n "$ldir" ] && [ "$ldir" = "$mach" ] && [ "${#srvfence[@]}" -gt 0 ]; then
   # w8297: the machine's folder is the fenced server's alone (start_server); the job's own settings name a folder of its own.
   srv_dir=$ldir srv_cap=$cap
@@ -1075,16 +1031,33 @@ setenv SCCACHE_ERROR_LOG "$(nativepath "$tmpd/sccache-error.log")"
 wrapper=$(nativepath "$scc")
 setenv RUSTC_WRAPPER "$wrapper"
 
+# A push to main that reads the machine's folder uploads at stop what is newer than this marker (w8507), so it is made
+# before the server starts: every entry the job writes or reads from then on is newer. If it cannot be made, nothing is
+# uploaded: stop would otherwise have no way to tell this job's entries from the folder's.
+upsince=
+if [ "$upload" = 1 ] && [ -n "$ldir" ] && [ "$ldir" = "$mach" ]; then
+  upsince=$tmpd/sccache-upload-since
+  rm -f "$upsince" 2>/dev/null
+  if ! { : > "$upsince"; } 2>/dev/null || [ ! -f "$upsince" ] || [ -L "$upsince" ]; then
+    warn "cannot make the upload marker '$upsince'; this job uploads nothing"
+    upsince=; upload=0
+  fi
+fi
+
 # The exit status of --start-server is the check: a client that cannot start its server exits non-zero (or
 # is killed at its time limit), while --show-stats would exit 0 with zero counts either way.
 if start_server >/dev/null 2>&1; then
   printf 'FF_RUST_CACHE_ON=1\n' >> "$genv"
   putenv FF_RUST_CACHE_SCC "$scc"
   if [ "$upload" = 1 ]; then
-    putenv FF_RUST_CACHE_SERVER "$server" && putenv FF_RUST_CACHE_UPLOAD 1
-  fi
-  if [ -n "$copyto" ]; then
-    putenv FF_RUST_CACHE_COPY_TO "$(nativepath "$copyto")" && putenv FF_RUST_CACHE_GB "$gb"
+    # FF_RUST_CACHE_UPLOAD comes last: stop uploads only when it is 1, and without the two folder settings it would take
+    # SCCACHE_DIR, which on a host with no fence is the whole machine folder.
+    if [ -n "$upsince" ]; then
+      putenv FF_RUST_CACHE_UPLOAD_DIR "$(nativepath "$mach")" && putenv FF_RUST_CACHE_UPLOAD_SINCE "$(nativepath "$upsince")" \
+        && putenv FF_RUST_CACHE_SERVER "$server" && putenv FF_RUST_CACHE_UPLOAD 1
+    else
+      putenv FF_RUST_CACHE_SERVER "$server" && putenv FF_RUST_CACHE_UPLOAD 1
+    fi
   fi
   if [ -n "$trim" ]; then
     putenv FF_RUST_CACHE_TRIM "$(nativepath "$trim")" && putenv FF_RUST_CACHE_GB "$gb"
@@ -1107,7 +1080,9 @@ if start_server >/dev/null 2>&1; then
   fi
   if [ "$remote" = 1 ]; then
     rsum="$server (READ_ONLY)"
-    [ "$upload" = 1 ] && rsum="$rsum; this job uploads its entries at stop"
+    if [ "$upload" = 1 ]; then
+      if [ -n "$upsince" ]; then rsum="$rsum; this job uploads what it wrote or used since its start, at stop"; else rsum="$rsum; this job uploads its entries at stop"; fi
+    fi
   fi
   say "sccache is on: local $lsum, shared $rsum"
   # The local folder's entries now, for stop's count of what this job wrote (w8290).

@@ -80,10 +80,10 @@ files() { find "$1" -type f ! -name CACHEDIR.TAG | wc -l | tr -d ' '; }
 echo "a push to main: builds three crates, uploads at stop"
 m1=$(mark)
 ( jenv 1 push refs/heads/main; jstart; rc a; rc b; rc c; jstat; jstop ) > "$T/leg1.out" 2>&1
-check "sccache is on, with the shared cache, as the job's own read-write folder" "$(grep -c '^rust-cache: sccache is on: local .*sccache-job-cache (READ_WRITE), the job.s own, shared .* (READ_ONLY); this job uploads' "$T/leg1.out")" 1
+check "sccache is on, with the shared cache, on the machine's folder read-write (w8507)" "$(grep -c "^rust-cache: sccache is on: local $T/mach (READ_WRITE).*, shared .* (READ_ONLY); this job uploads what it wrote or used since its start, at stop" "$T/leg1.out")" 1
 check "three misses, no hit" "$(sed -n 's/^STATS //p' "$T/leg1.out")" "0 3"
-check "the upload put three entries, and the copy into the machine's folder three" "$(grep '^rust-cache: upload' "$T/leg1.out" | sed 's/, [0-9]* s$//') | $(grep '^rust-cache: copy' "$T/leg1.out" | sed 's/.*: copied/copied/; s/, [0-9]* s$//')" \
-  "rust-cache: upload to the shared cache: uploaded 3, skipped 0 (0 already there, 0 over 256 MiB), failed 0 | copied 3, already there 0, failed 0, evicted 0"
+check "the upload put the three entries the job wrote (those newer than its marker), and stop held the machine's folder to its cap" "$(grep '^rust-cache: upload' "$T/leg1.out" | sed 's/, [0-9]* s$//') | $(grep -c "^rust-cache: the machine's cache folder .* held to" "$T/leg1.out")" \
+  "rust-cache: upload to the shared cache: uploaded 3, skipped 0 (0 already there, 0 over 256 MiB), failed 0 | 1"
 check "the store has three entries" "$(files "$T/store")" 3
 check "every PUT was made with a bearer token (by the upload, never by sccache)" "$(req "$m1" | grep -c '^PUT ') $(req "$m1" | grep '^PUT ' | grep -vc 'auth=1 ua=curl')" "3 0"
 # curl reads it at start and in the breaker's checks; sccache itself never may.
@@ -99,7 +99,7 @@ check "the shared cache is asked only for d, which the folder lacks, and nothing
 check "sccache never evicts in the machine's folder (review w8290 D1/D2): its limit is 1000000G" "$(sed -n 's/^MAX //p' "$T/leg2.out")" 1073741824000000
 check "stop held the folder to local-gb with its own trim" "$(grep -c "^rust-cache: the machine's cache folder .* held to 1 GB: evicted 0" "$T/leg2.out")" 1
 check "the pull request wrote its miss to the machine's folder (w8290), and no token was used" "$(files "$T/mach") $(grep -c 'token' "$T/req.log")" "$((before + 1)) 1"
-check "its stop: nothing uploaded, nothing copied, no request but d's GET" "$(grep -c '^rust-cache: upload\|^rust-cache: copy' "$T/leg2.out") $(req "$m2" | grep -c -v '^GET /v1/health\|\.sccache_check')" "0 1"
+check "its stop: nothing uploaded, no request but d's GET" "$(grep -c '^rust-cache: upload' "$T/leg2.out") $(req "$m2" | grep -c -v '^GET /v1/health\|\.sccache_check')" "0 1"
 
 echo "a pull request: the machine's folder is empty, the shared cache has the entries"
 rm -rf "$T/mach"; mkdir -p "$T/mach"; m3=$(mark)
@@ -119,7 +119,7 @@ check "all six built" "$(grep -c 'BUILD FAILED' "$T/leg4.out")" 0
 # about 6 s, and what is left builds locally.
 within "the chain finishes in good time though the server holds every request" "$chain4" 13
 check "stop says the breaker tripped, and uploads nothing" "$(grep -c 'the breaker tripped' "$T/leg4.out") $(grep -c '^rust-cache: upload' "$T/leg4.out") $(req "$m4" | grep -c '^PUT \|^POST /v1/token')" "1 0 0"
-check "  the copy into the machine's folder still runs" "$(grep -c '^rust-cache: copy' "$T/leg4.out") $(files "$T/mach")" "1 6"
+check "  the trim of the machine's folder still runs, and it holds the six entries the job wrote there" "$(grep -c "^rust-cache: the machine's cache folder .* held to" "$T/leg4.out") $(files "$T/mach")" "1 6"
 echo "  (job: $(sed -n 's/^STOP //p' "$T/leg4.out") s)"
 
 echo "a push to main whose server stops answering just before stop"
