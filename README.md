@@ -25,7 +25,7 @@ jobs:
 | `playwright` (`browsers`, `working-directory`, `with-deps`) | checks the baked browsers are for this `@playwright/test`; a mismatch fails, naming the line to bump | `npx playwright install [--with-deps] <browsers>` |
 | `upload` (`name`, `path`, `retention-days`) | `ffbox-handoff`: hands the zip and the job's own credential to the host, which uploads it | `actions/upload-artifact` |
 | `workspace` (`verb`, `scope`, `branch`, `fallback`, `target`, `exclude`, `server`) | `restore` (before `checkout`, which keeps `clean: false`): unpacks the newest cache entry the host mounted for this pool, trying the job's branch, its pull request's base, then `fallback`; `save` (at the end): offers the workspace as `<branch>@<scope>.tar`, which the host keeps only from the repository's own `rebuild-caches.yml` on its default branch. The work and the branch key are the image's `/opt/ffghr/ffghr-workspace.sh`, one script for every repository (`scripts/ffbox-workspace.sh`). Only on the host's folder route (see "Which cache a job uses"); a network cache address makes it do nothing | nothing (a cold job) |
-| `rust-cache` (`verb`, `server`, `local-dir`, `local-gb`, `basedirs`, `upload-seconds`) | nothing: FFBox jobs use the host's folder cache, whose workspace entry already holds the warm target directory | `start`: sccache in front of rustc, with a local disk cache and the shared compile cache server when the machine can reach it; `stop`: prints its hits and misses and, on a push to `main`, uploads the entries the job built and copies them into the machine's folder. See below |
+| `rust-cache` (`verb`, `server`, `local-dir`, `local-gb`, `basedirs`, `upload-seconds`) | nothing: FFBox jobs use the host's folder cache, whose workspace entry already holds the warm target directory | `start`: sccache in front of rustc, with a local disk cache and the shared compile cache server when the machine can reach it; `stop`: prints its hits and misses and, on a push to `main`, uploads the entries the job wrote or used. See below |
 
 **A pull request merged before its jobs start.** GitHub deletes the test merge (`refs/pull/N/merge`) once a pull request
 is merged or closed, so on FFBox a job still queued cannot fetch it. `checkout` then tests the pull request's head commit
@@ -62,7 +62,7 @@ jobs:
 `start` (before the first `cargo` step) puts [sccache](https://github.com/mozilla/sccache) in front of `rustc`: a local
 disk cache and, when the machine can reach one, the shared compile cache server (ffbox `ffcompilecache`), which sccache
 only ever reads. `stop` (at the end) prints the hits, misses and errors, stops sccache and, on a push to `main`, uploads
-the entries the job added. It must run with `if: always()`, and on a writing job the workflow needs
+the entries the job wrote or used. It must run with `if: always()`, and on a writing job the workflow needs
 `permissions: id-token: write`, or nothing is uploaded. Neither verb ever fails a job for a cache; only an unknown `verb`
 does. Set `CARGO_INCREMENTAL=0` for the build: sccache does not cache incremental compiles, so without it the workspace's
 own crates are never cached. Keep the build's `CARGO_*` environment equal to the other side of the shared cache: sccache
@@ -126,15 +126,15 @@ input and `FF_COMPILE_CACHE_URL=` (the way to opt out of the shared cache) win o
   hangs). Nothing secret is in `GITHUB_ENV` or in the sccache server's environment.
 - **Only a push to `main` writes the shared server** (the event is `push` and the ref is `refs/heads/main`, whatever the
   repository's default branch is; the server grants writes to nothing else). **Every job writes the machine's local folder**
-  (`FF_COMPILE_CACHE_DIR`, w8290, lothsahn: "Accept the risk, let every build write to it"): every job but a push to `main`
-  reads and writes it directly, `READ_WRITE`, and the server read-only. Its sccache server never evicts there (its cap is
+  (`FF_COMPILE_CACHE_DIR`, w8290, lothsahn: "Accept the risk, let every build write to it"): every job, a push to `main`
+  too (w8507), reads and writes it directly, `READ_WRITE`, and the server read-only. Its sccache server never evicts there (its cap is
   `1000000G`): sccache's own eviction deletes by the path it indexed at the first compile, through any link a worker swaps
-  in later (review w8290), so `stop` holds the folder to `local-gb` instead, with the same trim as the copy below
+  in later (review w8290), so `stop` holds the folder to `local-gb` instead, with the trim below
   (`the machine's cache folder ... held to N GB: evicted X`). The folder may pass `local-gb` while jobs run. The accepted
   risk: a tampered build can plant an entry that later builds on that machine reuse. A machine folder that is itself a link
   (a trailing slash does not hide one) is not used.
   **Every process that touches the machine folder runs in a write fence (w8297)**, since a worker on an FF Factory machine
-  may plant a link in it: the sccache server, the copy and the trim may write only the machine folder and the job's own
+  may plant a link in it: the sccache server and the trim may write only the machine folder and the job's own
   folders (its temp folders, workspace and target). On Linux the fence is FF Factory's Landlock script, named by the
   machine's config file (`FF_COMPILE_CACHE_FENCE`); a Linux runner without it, or where it does not hold, does not use
   the machine folder (nor does a system other than Linux, macOS or Windows). On macOS it is `sandbox-exec`. Before the
@@ -143,14 +143,19 @@ input and `FF_COMPILE_CACHE_URL=` (the way to opt out of the shared cache) win o
   workspace or target is `/`, the home folder or holds the machine folder does not use it either. Windows has no fence:
   see FF Factory's docs/ffu-sandboxes.md "The compile cache" (w8297; the route stays open within the risk lothsahn accepted in w8219, and no request for a Windows runner fence is open).
   Pull request code runs as the same user on the same runner, so the machine folder is something a pull request can
-  fill, and a push to `main` must not publish what is in it: nothing a pull request leaves in the machine folder is
-  uploaded. (Processes of the same user can still tamper with the job's own folder and with the sccache binary, as they can
-  with the toolchain; this keeps a pull request's leftovers out of the shared cache, it is not a sandbox.) A writing job therefore does not read it: its local level is a
-  fresh folder of its own under `RUNNER_TEMP` (`sccache-job-cache`, emptied at start, capped by `local-gb`), read-write,
-  with the server read-only behind it. The upload is `stop`'s, and it is from that folder alone: it exchanges
+  fill, and a push to `main` reads and writes it like any other job (w8507, lothsahn: "Stop worrying about whether workers
+  poison the cache. Make it work so that we get the maximum speed up. Workers generally do trustworthy things, but we want
+  to block most mistakes"). **The accepted risk, plainly: an entry that a pull request or any other job planted in the machine
+  folder, and the push then reused, or one that a job running at the same time wrote there, can be uploaded to the shared
+  cache.** What remains is a filter against mistakes, not a guard: `start` makes a marker file (`RUNNER_TEMP/sccache-upload-since`)
+  before the server starts, and `stop` uploads only the files newer than it (`find -newer`), by the folder's physical path, so
+  what other jobs left in the folder before the push is uploaded only if the push used it (a disk hit sets an entry's time). If
+  the marker cannot be made, or is gone at `stop`, nothing is uploaded. A push to `main` that can upload but has no usable
+  machine folder (none configured, or refused by the sweep above) keeps a fresh folder of its own under `RUNNER_TEMP`
+  (`sccache-job-cache`, emptied at start, capped by `local-gb`) and uploads all of it. The upload is `stop`'s: it exchanges
   the job's GitHub OIDC token (audience `ffcompilecache`; the `ACTIONS_ID_TOKEN_REQUEST_*` variables exist in every step of
   a job with `id-token: write`) at `$server/v1/token` for a short-lived write token, masks both tokens, and keeps them
-  off every command line (curl reads its config from stdin). It then uploads every file in the folder,
+  off every command line (curl reads its config from stdin). It then uploads every file in that folder (newer than the marker, when it is the machine's),
   sccache's `<dir>/<k0>/<k1>/<key>` to the server's `<prefix>/<k0>/<k1>/<k2>/<key>` (`k2` is the key's third
   character), each with its own `curl --connect-timeout 2 --max-time 30`. A file over 256 MiB is skipped, and so is one the
   server already has (a `HEAD` first, for every entry from one curl process: with both levels, sccache copies a shared hit into the
@@ -160,22 +165,17 @@ input and `FF_COMPILE_CACHE_URL=` (the way to opt out of the shared cache) win o
   `upload-seconds` (default 120). `stop` prints `uploaded, skipped, failed` counts and the seconds. Without `id-token: write`, or if the
   server refuses the token, nothing is uploaded and the log says so. A job that does not run `stop` (or runs it without
   `if: always()` and fails earlier) uploads nothing.
-  After the upload, `stop` copies the folder's entries into the machine folder (a local `cp`, an existing entry is kept,
-  120 seconds at most, never failing the job), so pull requests on this machine hit what the push built, and a machine
-  that cannot reach the server (no upload) still builds its pull requests from a warm local cache. Each file is copied to
-  `<k0>/<k1>/.sccachetmp-<key>-<pid>-<random>`, from inside that folder and only when every step to it is a real folder
-  (a link there counts the entry as failed), opened with noclobber under a random name, and renamed over the key when whole (`mv -fT`, BSD `mv -fh`: a rename
-  replaces a link at the key and never follows it; w8297), and counted only when the temp name is gone (sccache removes that prefix itself, and never reads it as an
-  entry), so a killed copy leaves no half entry under a key. Then the copy holds the machine folder to `local-gb`: stray temp
+  After the upload (or with none), `stop` holds the machine folder to `local-gb` (120 seconds at most, `RUST_CACHE_COPY_SECS`, never
+  failing the job): stray temp
   files over an hour old go, then the oldest entries by modification time until it is under the limit. The trim lists
   only sccache's entry layout (`<k0>/<k1>/<64-hex key>` and `preprocessor/<k0>/<k1>/<key>`) with a `find` run from inside
   the folder that follows no link, and deletes each file from inside its own folder, so no link in the folder and no name with a
   newline in it takes a delete outside. These are checks, not locks: where a worker can write the folder (shared_lock off
-  or warn on FF Factory machines), one that swaps a link in and out while the copy or trim runs can still redirect one
+  or warn on FF Factory machines), one that swaps a link in and out while the trim runs can still redirect one
   (review w8290, measured: 10 times in 16,595), as it can sccache's own writes; on macOS and Linux the write fence above keeps any such
   redirect inside the machine folder and the job's own folders (w8297). Where the folder is locked to workers, nothing in it changes under the trim but the jobs' own servers.
   Two more effects of several servers on one folder: a server that starts deletes every `.sccachetmp*` file in the
-  folder, so a copy running then loses those entries (counted failed), and a read-only server's hits do not refresh an
+  folder, and a read-only server's hits do not refresh an
   entry's time, so entries only locked slots hit are evicted first. A `local-gb` of 0 or one that is not a number trims nothing.
 - **A shared cache that stops answering mid-job is dropped (the breaker).** A server that passed `start` and then stalls would
   cost every uncached crate `SCCACHE_CACHE_READ_TIMEOUT_SECS` (3 s) on the build's critical path. So `start` also launches a small
@@ -184,7 +184,7 @@ input and `FF_COMPILE_CACHE_URL=` (the way to opt out of the shared cache) win o
   `sccache-breaker.tripped` and restarts the job's sccache server on the same port with the same mode and limit, on the
   same folder only after a fresh sweep of the machine folder succeeds (else on the job's own folder, w8297), without the WebDAV and multi-level settings and the read timeout; clients in flight fall back to local compiles
   (a stopped server does not fail a build). If the sccache server on the port is not shown to be this job's, it is left alone.
-  `stop` then says the breaker tripped and uploads nothing, and still copies to the machine folder. Never fails the job.
+  `stop` then says the breaker tripped and uploads nothing, and still trims the machine folder. Never fails the job.
 - **Keys never cross repositories.** `SCCACHE_WEBDAV_KEY_PREFIX` is `<owner>_<repo>` of the job's repository.
 - **A server this job did not start is never stopped.** If anything accepts a connection on the sccache port at `start`
   (another runner's server, one a killed job left behind), the cache is off for the job: `RUSTC_WRAPPER` is cleared with one
@@ -193,12 +193,12 @@ input and `FF_COMPILE_CACHE_URL=` (the way to opt out of the shared cache) win o
   a killed job left behind goes away by itself, and a client that finds its server gone (idled out in a long gap) starts a new one
   with the client's own environment, which holds every `SCCACHE_*` setting.
 
-On Windows the paths `start` writes to `GITHUB_ENV` (`SCCACHE_DIR`, `SCCACHE_ERROR_LOG`, the wrapper and the copy target) are
+On Windows the paths `start` writes to `GITHUB_ENV` (`SCCACHE_DIR`, `SCCACHE_ERROR_LOG`, the wrapper, and the upload and trim folders and the marker) are
 converted with `cygpath -m` when it exists. When a time limit kills a call, it also runs `taskkill //F //T` on the
 process's Windows pid (from `/proc/<pid>/winpid`), because a bash kill does not reach a native child there. **The Windows
 paths (`cygpath`, `taskkill`) are written from the documentation and are not verified on Windows.**
 `start` sets, for the later steps and for the sccache server it starts: `RUSTC_WRAPPER`, `SCCACHE_DIR`,
-`SCCACHE_CACHE_SIZE` (`local-gb` for a push to `main`'s own folder, `1000000G` on the machine folder), `SCCACHE_LOCAL_RW_MODE` (`READ_WRITE`, w8290), `SCCACHE_WEBDAV_ENDPOINT` (`$server/cache`, no trailing slash), `SCCACHE_WEBDAV_KEY_PREFIX`, `SCCACHE_WEBDAV_RW_MODE` (always `READ_ONLY`),
+`SCCACHE_CACHE_SIZE` (`local-gb` for the own folder of a push to `main` with no machine folder, `1000000G` on the machine folder), `SCCACHE_LOCAL_RW_MODE` (`READ_WRITE`, w8290), `SCCACHE_WEBDAV_ENDPOINT` (`$server/cache`, no trailing slash), `SCCACHE_WEBDAV_KEY_PREFIX`, `SCCACHE_WEBDAV_RW_MODE` (always `READ_ONLY`),
 `SCCACHE_WEBDAV_DISABLE_CREATE_DIR`, `SCCACHE_SKIP_CACHE_CHECK`, `SCCACHE_CACHE_READ_TIMEOUT_SECS=3` (a stalled cache read stops holding a compile for a minute; only with a shared cache),
 `SCCACHE_BASEDIRS` (separated by `;` on Windows, `:` elsewhere), and `CARGO_HOME` (its value when set, else `$HOME/.cargo`, in the
 Windows form from `cygpath -w` there; always exported, and always one of the base directories),
