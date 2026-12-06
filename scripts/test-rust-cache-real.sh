@@ -80,7 +80,7 @@ files() { find "$1" -type f ! -name CACHEDIR.TAG | wc -l | tr -d ' '; }
 echo "a push to main: builds three crates, uploads at stop"
 m1=$(mark)
 ( jenv 1 push refs/heads/main; jstart; rc a; rc b; rc c; jstat; jstop ) > "$T/leg1.out" 2>&1
-check "sccache is on, with the shared cache, on the machine's folder read-write (w8507)" "$(grep -c "^rust-cache: sccache is on: local $T/mach (READ_WRITE).*, shared .* (READ_ONLY); this job uploads what it wrote or used since its start, at stop" "$T/leg1.out")" 1
+check "sccache is on, with the shared cache, on the machine's folder read-write (w8507)" "$(grep -c "^rust-cache: sccache is on: local .*/mach (READ_WRITE).*, shared .* (READ_ONLY); this job uploads what it wrote or used since its start, at stop" "$T/leg1.out")" 1
 check "three misses, no hit" "$(sed -n 's/^STATS //p' "$T/leg1.out")" "0 3"
 check "the upload put the three entries the job wrote (those newer than its marker), and stop held the machine's folder to its cap" "$(grep '^rust-cache: upload' "$T/leg1.out" | sed 's/, [0-9]* s$//') | $(grep -c "^rust-cache: the machine's cache folder .* held to" "$T/leg1.out")" \
   "rust-cache: upload to the shared cache: uploaded 3, skipped 0 (0 already there, 0 over 256 MiB), failed 0 | 1"

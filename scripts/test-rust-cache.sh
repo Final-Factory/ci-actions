@@ -434,7 +434,9 @@ fi
 check "the marker gone: nothing uploaded (never the whole folder), said so, exit 0" "$(rm -f "$tmp/rt/sccache-upload-since"; stoprun "${OIDCENV[@]}") $(count 'nothing uploaded' "$tmp/log") $(exists "$tmp/put.log")" "0 1 no"
 : > "$tmp/rt/sccache-upload-since"
 check "the machine's folder gone: nothing uploaded, said so, exit 0" "$(rm -rf "$tmp/c"; stoprun "${OIDCENV[@]}") $(count 'nothing uploaded' "$tmp/log") $(exists "$tmp/put.log")" "0 1 no"
-check "the upload variables without the folder or the marker never fall back to SCCACHE_DIR" "$(stoprun "${OIDCENV[@]}" FF_RUST_CACHE_UPLOAD_SINCE= SCCACHE_DIR="$tmp/rt") $(exists "$tmp/put.log")" "0 no"
+entry "$K1" "$tmp/c"
+check "the marker setting empty: nothing uploaded from the folder" "$(rm -f "$tmp/put.log"; stoprun "${OIDCENV[@]}" FF_RUST_CACHE_UPLOAD_SINCE= SCCACHE_DIR="$tmp/c") $(exists "$tmp/put.log")" "0 no"
+check "no folder setting on a job that used the machine's folder: never a fall back to SCCACHE_DIR (the whole folder)" "$(rm -f "$tmp/put.log"; stoprun "${OIDCENV[@]}" FF_RUST_CACHE_UPLOAD_DIR= SCCACHE_DIR="$tmp/c") $(count 'nothing uploaded: this job used' "$tmp/log") $(exists "$tmp/put.log")" "0 1 no"
 
 echo "push to main: stop, no machine folder: everything in the job's own folder is uploaded"
 run "${PUSH[@]}" SERVER=$S HEALTH=1 "${OIDCENV[@]}" >/dev/null

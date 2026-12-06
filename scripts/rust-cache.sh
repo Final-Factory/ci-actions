@@ -294,6 +294,11 @@ upload_main() {
   local prefix=${SCCACHE_WEBDAV_KEY_PREFIX:-} cap=${UPLOAD_SECONDS:-120} cf up present big fail state rc
   # The machine's folder (w8507): only what is newer than the start step's marker, read along its physical path (real_dir),
   # never through a link. A marker that is gone uploads nothing, never the whole folder.
+  # A job that used the machine's folder (stop trims it) without the folder setting would take SCCACHE_DIR, on a host with no
+  # fence the whole machine folder: refused here as well, not only by start's order of settings (review w8507).
+  if [ -z "${FF_RUST_CACHE_UPLOAD_DIR:-}" ] && [ -n "${FF_RUST_CACHE_TRIM:-}" ]; then
+    say "nothing uploaded: this job used the machine's cache folder, and the start step left no marker to upload by"; return 0
+  fi
   if [ -n "${FF_RUST_CACHE_UPLOAD_DIR:-}" ]; then
     since=${FF_RUST_CACHE_UPLOAD_SINCE:-}
     if [ -z "$since" ] || [ ! -f "$since" ] || [ -L "$since" ] || ! real_dir "$FF_RUST_CACHE_UPLOAD_DIR"; then
